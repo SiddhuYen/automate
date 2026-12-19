@@ -16,6 +16,29 @@ public enum ClaudeEvent: Sendable, Equatable {
     case usage([UsageWindow])
     /// The skills this session can run (from the init event), so "skills" by text can list them.
     case skills([String])
+    /// Claude Code moved this session to another model on its own (e.g. Fable's allowance ran out and it fell back
+    /// to the default model rather than paid usage credits). `note` is the CLI's own line about it.
+    case modelSwitched(from: String, to: String, note: String)
+    /// The background tasks still running (Bash run_in_background, Monitor, background agents), from the CLI's
+    /// `background_tasks_changed` event. While any run, `claude -p` stays alive after its result and wakes up for
+    /// each one's notification, so a turn can end with "Done" long before the process exits.
+    case backgroundTasks([ClaudeBackgroundTask])
+    /// Claude started on a message sent to it (the echo `--replay-user-messages` gives). Background-task wake-ups
+    /// aren't echoed, so the next result after this one answers a message.
+    case messageReceived
+}
+
+/// A task Claude Code runs in the background of a session.
+public struct ClaudeBackgroundTask: Sendable, Equatable, Identifiable {
+    public var id: String
+    public var type: String          // "local_bash", "monitor", "local_agent", ...
+    public var description: String
+
+    public init(id: String, type: String, description: String) {
+        self.id = id
+        self.type = type
+        self.description = description
+    }
 }
 
 /// One of the subscription's usage limits (e.g. the 5-hour or 7-day window), from the CLI's rate_limit_event.
@@ -24,25 +47,47 @@ public struct UsageWindow: Codable, Sendable, Equatable, Identifiable {
     public var utilization: Double   // 0...1
     public var resetsAt: Date?
     public var status: String        // "allowed", "allowed_warning", "rejected"
+    /// When Claude last reported this window (nil for readings saved before this was kept).
+    public var updatedAt: Date?
 
     public var id: String { name }
 
-    public init(name: String, utilization: Double, resetsAt: Date?, status: String) {
+    public init(name: String, utilization: Double, resetsAt: Date?, status: String, updatedAt: Date? = nil) {
         self.name = name
         self.utilization = utilization
         self.resetsAt = resetsAt
         self.status = status
+        self.updatedAt = updatedAt
     }
 
-    /// "5-hour", "7-day", or the raw name.
+    /// "5-hour", "7-day", "7-day Opus", or a readable form of a name we don't know yet
+    /// ("seven_day_cowork" → "7-day cowork").
     public var label: String {
         switch name {
         case "five_hour": return "5-hour"
         case "seven_day": return "7-day"
         case "seven_day_opus": return "7-day Opus"
         case "seven_day_sonnet": return "7-day Sonnet"
-        default: return name.replacingOccurrences(of: "_", with: " ")
+        case "seven_day_oauth_apps": return "7-day OAuth apps"
+        default:
+            for (prefix, nice) in [("seven_day_", "7-day "), ("five_hour_", "5-hour ")] where name.hasPrefix(prefix) {
+                return nice + name.dropFirst(prefix.count).replacingOccurrences(of: "_", with: " ")
+            }
+            return name.replacingOccurrences(of: "_", with: " ")
         }
+    }
+
+    /// Each rate_limit_event may carry only some windows, so keep the latest reading of each one by name.
+    /// Windows whose reset time has passed are dropped (their reading is stale).
+    public static func merge(_ old: [UsageWindow], with new: [UsageWindow], now: Date = Date()) -> [UsageWindow] {
+        var byName = Dictionary(old.map { ($0.name, $0) }, uniquingKeysWith: { _, b in b })
+        for var w in new {
+            if w.updatedAt == nil { w.updatedAt = now }
+            byName[w.name] = w
+        }
+        return byName.values
+            .filter { $0.resetsAt.map { $0 > now } ?? true }
+            .sorted { $0.name < $1.name }
     }
 }
 
@@ -62,6 +107,17 @@ public enum ClaudeEventParser {
                 var events: [ClaudeEvent] = [.sessionStarted(sessionId: sid, model: obj["model"] as? String, cwd: obj["cwd"] as? String)]
                 if let skills = obj["skills"] as? [String], !skills.isEmpty { events.append(.skills(skills)) }
                 return events
+            }
+            if (obj["subtype"] as? String) == "model_consent_fallback", let to = obj["fallback_model"] as? String {
+                return [.modelSwitched(from: obj["original_model"] as? String ?? "", to: to,
+                                       note: obj["content"] as? String ?? "")]
+            }
+            if (obj["subtype"] as? String) == "background_tasks_changed", let tasks = obj["tasks"] as? [[String: Any]] {
+                return [.backgroundTasks(tasks.compactMap { t in
+                    guard let id = t["task_id"] as? String else { return nil }
+                    return ClaudeBackgroundTask(id: id, type: t["task_type"] as? String ?? "",
+                                          description: t["description"] as? String ?? "")
+                })]
             }
             return []
 
@@ -89,6 +145,7 @@ public enum ClaudeEventParser {
 
         case "user":
             if let parent = obj["parent_tool_use_id"] as? String, !parent.isEmpty { return [] }
+            if obj["isReplay"] as? Bool == true { return [.messageReceived] }
             guard let message = obj["message"] as? [String: Any],
                   let content = message["content"] as? [[String: Any]] else { return [] }
             var events: [ClaudeEvent] = []

@@ -13,16 +13,35 @@ struct MarkdownAction {
 struct SelectableMarkdown: NSViewRepresentable {
     let text: String
     var actions: [MarkdownAction] = []
+    /// Where relative file paths in the text are looked up (the thread's folder).
+    @Environment(\.markdownBaseFolder) private var baseFolder
+    @Environment(\.markdownFallbackFolder) private var fallbackFolder
 
     func makeNSView(context: Context) -> MarkdownTextView { MarkdownTextView() }
 
     func updateNSView(_ view: MarkdownTextView, context: Context) {
         view.actions = actions
-        view.setMarkdown(text)
+        view.setMarkdown(text, bases: [baseFolder, fallbackFolder].compactMap { $0 })
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView view: MarkdownTextView, context: Context) -> CGSize? {
         view.fittingSize(width: proposal.width)
+    }
+}
+
+private struct MarkdownBaseFolderKey: EnvironmentKey { static let defaultValue: URL? = nil }
+private struct MarkdownFallbackFolderKey: EnvironmentKey { static let defaultValue: URL? = nil }
+
+extension EnvironmentValues {
+    /// The folder relative file paths in markdown refer to (a thread's or a run's working directory).
+    var markdownBaseFolder: URL? {
+        get { self[MarkdownBaseFolderKey.self] }
+        set { self[MarkdownBaseFolderKey.self] = newValue }
+    }
+    /// Tried when a relative path isn't in `markdownBaseFolder` (a report's paths are often from the project root).
+    var markdownFallbackFolder: URL? {
+        get { self[MarkdownFallbackFolderKey.self] }
+        set { self[MarkdownFallbackFolderKey.self] = newValue }
     }
 }
 
@@ -42,11 +61,18 @@ final class CodeRef: NSObject {
 
 final class MarkdownTextView: NSTextView {
     private(set) var markdown: String?
+    private var bases: [URL] = []
     var actions: [MarkdownAction] = []
     private var copyButtons: [NSButton] = []
     private var buttonCode: [ObjectIdentifier: String] = [:]
     /// Measured sizes by proposed width (-1 = no width); SwiftUI asks again on every layout pass.
     private var sizeCache: [CGFloat: CGSize] = [:]
+    /// A second layout of the same text, used only for measuring. SwiftUI asks for sizes while it's laying
+    /// out the window; resizing the live text container then made AppKit lay out views that were already
+    /// being laid out (_NSDetectedLayoutRecursion), which could leave the whole window blank.
+    private let measureLayout = NSLayoutManager()
+    static let idealWidth: CGFloat = 400
+    private let measureContainer = NSTextContainer(size: NSSize(width: 600, height: CGFloat.greatestFiniteMagnitude))
 
     init() {
         // An explicit NSLayoutManager keeps this on TextKit 1, which NSTextBlock/NSTextTable need.
@@ -57,6 +83,9 @@ final class MarkdownTextView: NSTextView {
         container.widthTracksTextView = true
         container.lineFragmentPadding = 0
         layout.addTextContainer(container)
+        measureContainer.lineFragmentPadding = 0
+        measureLayout.addTextContainer(measureContainer)
+        storage.addLayoutManager(measureLayout)
         super.init(frame: .zero, textContainer: container)
         isEditable = false
         isSelectable = true
@@ -70,33 +99,63 @@ final class MarkdownTextView: NSTextView {
     override init(frame: NSRect, textContainer: NSTextContainer?) { super.init(frame: frame, textContainer: textContainer) }
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    func setMarkdown(_ text: String) {
-        guard text != markdown else { return }
+    func setMarkdown(_ text: String, bases: [URL] = []) {
+        guard text != markdown || bases != self.bases else { return }
         markdown = text
+        self.bases = bases
         sizeCache.removeAll()
-        textStorage?.setAttributedString(MarkdownAttributed.make(text))
+        let attributed = NSMutableAttributedString(attributedString: MarkdownAttributed.make(text))
+        Self.linkFilePaths(in: attributed, bases: bases)
+        textStorage?.setAttributedString(attributed)
         needsLayout = true
         invalidateIntrinsicContentSize()
     }
 
-    func fittingSize(width: CGFloat?) -> CGSize {
-        guard let layoutManager, let textContainer else { return .zero }
-        let w = width.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-        if let cached = sizeCache[w ?? -1] { return cached }
-        textContainer.containerSize = NSSize(width: w ?? 100_000, height: .greatestFiniteMagnitude)
-        layoutManager.ensureLayout(for: textContainer)
-        let used = layoutManager.usedRect(for: textContainer)
-        let size = CGSize(width: w ?? ceil(used.width), height: ceil(used.height))
-        sizeCache[w ?? -1] = size
-        // Measuring at another width moved the live layout; put it back so what's shown doesn't reflow.
-        if bounds.width > 0, textContainer.containerSize.width != bounds.width {
-            textContainer.containerSize = NSSize(width: bounds.width, height: .greatestFiniteMagnitude)
+    /// Inline `code` that names an existing file or folder becomes a link that opens it in Automate.
+    static func linkFilePaths(in s: NSMutableAttributedString, bases: [URL]) {
+        let all = NSRange(location: 0, length: s.length)
+        var spans: [(NSRange, URL)] = []
+        s.enumerateAttribute(.backgroundColor, in: all) { value, range, _ in
+            guard value != nil, s.attribute(.mdCode, at: range.location, effectiveRange: nil) == nil,
+                  s.attribute(.link, at: range.location, effectiveRange: nil) == nil,
+                  let font = s.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont,
+                  font.isFixedPitch || font.fontDescriptor.symbolicTraits.contains(.monoSpace),
+                  let url = FileLinks.resolve((s.string as NSString).substring(with: range), bases: bases) else { return }
+            spans.append((range, url))
         }
+        for (range, url) in spans { s.addAttribute(.link, value: url, range: range) }
+    }
+
+    /// File links (paths in replies, or markdown links to files) open in Automate; web links in the browser.
+    override func clicked(onLink link: Any, at charIndex: Int) {
+        var url = link as? URL ?? (link as? String).flatMap { URL(string: $0) }
+        if let u = url, u.scheme == nil, let resolved = FileLinks.resolve(u.path.removingPercentEncoding ?? u.path, bases: bases) {
+            url = resolved
+        }
+        if let url, url.isFileURL {
+            AppModel.shared.openFile(url)
+        } else {
+            super.clicked(onLink: link, at: charIndex)
+        }
+    }
+
+    func fittingSize(width: CGFloat?) -> CGSize {
+        let w = width.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let key = width == 0 ? 0 : (w ?? -1)
+        if let cached = sizeCache[key] { return cached }
+        // With no width offered (a split view or a non-lazy stack asking for the ideal size), answer with a
+        // reading width, not the unwrapped length of the longest paragraph: that made the whole detail
+        // column thousands of points wide, with text running off both sides of the window.
+        measureContainer.containerSize = NSSize(width: w ?? Self.idealWidth, height: .greatestFiniteMagnitude)
+        measureLayout.ensureLayout(for: measureContainer)
+        let used = measureLayout.usedRect(for: measureContainer)
+        let fitted = w ?? (width == 0 ? 0 : min(ceil(used.width), Self.idealWidth))
+        let size = CGSize(width: fitted, height: ceil(used.height))
+        sizeCache[key] = size
         return size
     }
 
     override func layout() {
-        // sizeThatFits may have measured at another width; lay out at the real one.
         if let textContainer, textContainer.containerSize.width != bounds.width {
             textContainer.containerSize = NSSize(width: bounds.width, height: .greatestFiniteMagnitude)
         }
@@ -413,7 +472,13 @@ enum MarkdownAttributed {
             }
             if let link = run.link { attrs[.link] = link }
             attrs[.font] = f
-            out.append(NSAttributedString(string: String(parsed[run.range].characters), attributes: attrs))
+            var text = String(parsed[run.range].characters)
+            if let image = run.imageURL {
+                // ![alt](file): a link that opens the picture (it was also texted, if this went to your phone).
+                attrs[.link] = image
+                text = "🖼 " + (text.isEmpty ? image.lastPathComponent : text)
+            }
+            out.append(NSAttributedString(string: text, attributes: attrs))
         }
         return out
     }

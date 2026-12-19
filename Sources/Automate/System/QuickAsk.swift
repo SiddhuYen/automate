@@ -151,6 +151,14 @@ struct QuickAskView: View {
                     }
                     .labelsHidden()
                     .fixedSize()
+                    Button("Send to Automate Inbox") {
+                        model.capture(text)
+                        text = ""
+                        QuickAsk.shared.close()
+                    }
+                    .keyboardShortcut(.return, modifiers: [.command, .shift])
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help("The Inbox acts on it: calendar, tracks, reminders, or a thread for the work (⇧⌘↩)")
                     Text("↩ ask here · ⌘↩ answer in a notification · esc close")
                         .font(.caption)
                         .foregroundStyle(.secondary)

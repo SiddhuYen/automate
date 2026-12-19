@@ -15,8 +15,8 @@ struct ProjectSettingsSheet: View {
                 .foregroundStyle(.secondary)
             Form {
                 Picker("Model", selection: $project.model) {
-                    Text("App default (\(s.defaultModel.capitalized))").tag(String?.none)
-                    ForEach(ComposerView.models, id: \.self) { Text($0.capitalized).tag(String?.some($0)) }
+                    Text("App default (\(ClaudeModels.label(for: s.defaultModel)))").tag(String?.none)
+                    ModelPickerItems(current: project.model, optional: true)
                 }
                 Picker("Effort", selection: $project.effort) {
                     Text("App default (\(s.defaultEffort))").tag(String?.none)

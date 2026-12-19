@@ -90,6 +90,56 @@ public struct TelegramClient: Sendable {
         return lastId
     }
 
+    /// Sends a picture; returns its message id. Telegram rejects some as photos (very tall full-page screenshots,
+    /// odd sizes), so those go as a file instead, which also keeps full resolution.
+    @discardableResult
+    public func sendImage(chatId: Int64, data: Data, fileName: String, mimeType: String,
+                          replyTo: Int64? = nil) async throws -> Int64? {
+        var fields: [String: String] = ["chat_id": String(chatId)]
+        if let replyTo {
+            fields["reply_parameters"] = #"{"message_id":\#(replyTo),"allow_sending_without_reply":true}"#
+        }
+        let result: Any
+        do {
+            result = try await upload("sendPhoto", fields: fields, fileField: "photo", data: data,
+                                      fileName: fileName, mimeType: mimeType)
+        } catch let e as APIError where !e.isUnauthorized {
+            result = try await upload("sendDocument", fields: fields, fileField: "document", data: data,
+                                      fileName: fileName, mimeType: mimeType)
+        }
+        return ((result as? [String: Any])?["message_id"] as? NSNumber)?.int64Value
+    }
+
+    static func multipartBody(boundary: String, fields: [String: String], fileField: String, data: Data,
+                              fileName: String, mimeType: String) -> Data {
+        var body = Data()
+        func add(_ s: String) { body.append(Data(s.utf8)) }
+        for (name, value) in fields.sorted(by: { $0.key < $1.key }) {
+            add("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n")
+        }
+        let safeName = fileName.replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        add("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(fileField)\"; filename=\"\(safeName)\"\r\n")
+        add("Content-Type: \(mimeType)\r\n\r\n")
+        body.append(data)
+        add("\r\n--\(boundary)--\r\n")
+        return body
+    }
+
+    private func upload(_ method: String, fields: [String: String], fileField: String, data: Data,
+                        fileName: String, mimeType: String) async throws -> Any {
+        guard !token.isEmpty, let url = URL(string: "\(Self.apiBase)/bot\(token)/\(method)") else {
+            throw APIError(description: "No bot token", isUnauthorized: true)
+        }
+        let boundary = "automate-" + UUID().uuidString
+        var req = URLRequest(url: url, timeoutInterval: 120)
+        req.httpMethod = "POST"
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Self.multipartBody(boundary: boundary, fields: fields, fileField: fileField, data: data,
+                                          fileName: fileName, mimeType: mimeType)
+        return try await result(of: session.data(for: req))
+    }
+
     /// Telegram allows 4096 UTF-16 units per message. Split at paragraph or line breaks; at most `maxParts`.
     public static func split(_ text: String, limit: Int = 3900, maxParts: Int = 4) -> [String] {
         var parts: [String] = []
@@ -171,7 +221,11 @@ public struct TelegramClient: Sendable {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: params)
-        let (data, response) = try await session.data(for: req)
+        return try await result(of: session.data(for: req))
+    }
+
+    private func result(of reply: (Data, URLResponse)) throws -> Any {
+        let (data, response) = reply
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw APIError(description: "Telegram returned HTTP \(status)", isUnauthorized: status == 401)

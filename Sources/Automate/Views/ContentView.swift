@@ -29,6 +29,11 @@ struct ContentView: View {
                         if model.undo?.id == undo.id { model.undo = nil }
                     }
                 }
+                if model.signedOut {
+                    // Stays until a run works again; dismissing it wouldn't change that nothing is starting.
+                    BannerView(text: AppModel.signedOutText, actionTitle: "Try Again",
+                               action: { model.tryAgainAfterSignIn() }, dismiss: nil)
+                }
                 if let banner = model.banner {
                     BannerView(text: banner) { model.banner = nil }
                 }
@@ -92,26 +97,43 @@ struct DetailView: View {
             ThreadView(threadId: id).id(id)
         case .memory(let id):
             MemoryView(projectId: id).id(id)
+        case .files(let id):
+            ProjectFilesView(projectId: id).id(id)
         case .unread:
             UnreadView()
         case .messages:
             MessagesView()
         case .running:
             RunningView()
+        case .reminders:
+            RemindersView()
+        case .tracks:
+            TracksView()
+        case .trackThreads:
+            ThreadsByTrackView()
+        case .calendar:
+            CalendarView()
+        case .email:
+            EmailBoardView()
         }
     }
 }
 
 struct BannerView: View {
     let text: String
-    let dismiss: () -> Void
+    var actionTitle: String?
+    var action: (() -> Void)?
+    let dismiss: (() -> Void)?
 
     var body: some View {
         HStack(alignment: .top) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
             Text(text).textSelection(.enabled)
             Spacer()
-            Button(action: dismiss) { Image(systemName: "xmark").accessibilityLabel("Dismiss") }.buttonStyle(.borderless)
+            if let actionTitle, let action { Button(actionTitle, action: action) }
+            if let dismiss {
+                Button(action: dismiss) { Image(systemName: "xmark").accessibilityLabel("Dismiss") }.buttonStyle(.borderless)
+            }
         }
         .padding(10)
         .background(Color.orange.opacity(0.12))
@@ -177,7 +199,7 @@ struct SidebarView: View {
                         }
                     }
                 }
-                if !model.usage.isEmpty { UsageMeter(windows: model.usage) }
+                if let week = model.usage.first(where: { $0.name == "seven_day" }) { UsageMeter(window: week) }
                 HStack {
                     Button { model.addProject() } label: { Label("Add Project…", systemImage: "folder.badge.plus") }
                         .buttonStyle(.borderless)
@@ -243,18 +265,36 @@ struct SidebarView: View {
 
     @ViewBuilder private var sections: some View {
             Section {
+                Label("Calendar", systemImage: "calendar")
+                    .badge(model.tracksDueCount)
+                    .tag(SidebarItem.calendar)
+                Label("Tracks", systemImage: "flag.checkered")
+                    .tag(SidebarItem.tracks)
+                if model.mail != nil || model.mailError != nil {
+                    Label("Email", systemImage: "envelope")
+                        .badge(model.mail.map { MailBoard.needsYou($0, tracks: model.tracks).count } ?? 0)
+                        .tag(SidebarItem.email)
+                }
+                Label("Threads", systemImage: "list.bullet.indent")
+                    .badge(model.staleThreads.count)
+                    .tag(SidebarItem.trackThreads)
                 Label("Inbox", systemImage: "tray")
-                    .badge(model.inbox.count)
+                    .badge(model.inboxBadge)
                     .tag(SidebarItem.inbox)
-                Label("Activity", systemImage: "clock.arrow.circlepath")
-                    .tag(SidebarItem.activity)
-                Label("Unread", systemImage: "circle.badge")
+                Label("Unread", systemImage: "circlebadge")
                     .badge(model.unreadThreads.count)
                     .tag(SidebarItem.unread)
+                Label("Activity", systemImage: "clock.arrow.circlepath")
+                    .tag(SidebarItem.activity)
                 if model.runningLoopCount + model.runningThreadIds.count > 0 {
                     Label("Running", systemImage: "bolt.fill")
                         .badge(model.runningLoopCount + model.runningThreadIds.count)
                         .tag(SidebarItem.running)
+                }
+                if !model.reminders.isEmpty {
+                    Label("Reminders", systemImage: "bell")
+                        .badge(model.upcomingReminders.count)
+                        .tag(SidebarItem.reminders)
                 }
                 if model.messaging.isAnyChannelOn || !model.messaging.log.isEmpty {
                     Label("Messages", systemImage: "message")
@@ -293,6 +333,8 @@ struct SidebarView: View {
                 Section(isExpanded: expanded(project.id.uuidString)) {
                     Label("Memory", systemImage: "brain")
                         .tag(SidebarItem.memory(project.id))
+                    Label("Files", systemImage: "doc.text")
+                        .tag(SidebarItem.files(project.id))
                     // Loops kept in this project's .automate/loops folder.
                     ForEach(model.loops.filter { $0.projectId == project.id }) { loop in
                         LoopRow(loop: loop).tag(SidebarItem.loop(loop.id))
@@ -309,6 +351,7 @@ struct SidebarView: View {
                             model.showLoopWizard = true
                         }
                         Button("Edit Memory") { model.selection = .memory(project.id) }
+                        Button("Show Files") { model.selection = .files(project.id) }
                         Button("Project Settings…") { model.editingProject = project }
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([project.url]) }
                         Divider()
@@ -330,25 +373,29 @@ struct SidebarView: View {
     }
 }
 
-/// How much of the Claude subscription's usage limits are used, from the latest reply.
+/// The 7-day usage limit in the sidebar; click it for every limit (the Usage window).
 struct UsageMeter: View {
-    let windows: [UsageWindow]
+    @Environment(\.openWindow) private var openWindow
+    let window: UsageWindow
+
+    static func tint(_ u: Double) -> Color { u > 0.9 ? .red : u > 0.75 ? .orange : .accentColor }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(windows) { w in
-                HStack(spacing: 6) {
-                    Text(w.label).font(.caption2).foregroundStyle(.secondary).frame(width: 64, alignment: .leading)
-                    ProgressView(value: min(max(w.utilization, 0), 1))
-                        .tint(w.utilization > 0.9 ? .red : w.utilization > 0.75 ? .orange : .accentColor)
-                    Text("\(Int((w.utilization * 100).rounded()))%")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 32, alignment: .trailing)
-                }
-                .help(w.resetsAt.map { "Resets \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "")
+        Button { openWindow(id: "usage") } label: {
+            HStack(spacing: 6) {
+                Text(window.label).font(.caption2).foregroundStyle(.secondary).frame(width: 64, alignment: .leading)
+                ProgressView(value: min(max(window.utilization, 0), 1))
+                    .tint(Self.tint(window.utilization))
+                Text("\(Int((window.utilization * 100).rounded()))%")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, alignment: .trailing)
             }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .help((window.resetsAt.map { "Resets \($0.formatted(date: .abbreviated, time: .shortened)). " } ?? "")
+              + "Click to see all usage limits.")
     }
 }
 
@@ -358,7 +405,10 @@ struct ThreadRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if model.runningThreadIds.contains(thread.id) {
+            if model.isWaitingOnBackground(thread.id) {
+                Image(systemName: "hourglass").foregroundStyle(.secondary)
+                    .help("Answered; a background task is still running")
+            } else if model.runningThreadIds.contains(thread.id) {
                 ProgressView().controlSize(.small)
             } else {
                 Image(systemName: thread.pinned ? "pin.fill" : "bubble.left")
@@ -394,6 +444,8 @@ struct ThreadRow: View {
             if model.remoteThreadId == thread.id || thread.isOnPhone {
                 Button("Stop Continuing on Phone") { model.stopContinuingOnPhone(thread.id) }
             }
+            MoveThreadMenu(thread: thread)
+            FileUnderMenu(thread: thread)
             Divider()
             Button("Delete", role: .destructive) { model.deleteThread(thread.id) }
         }

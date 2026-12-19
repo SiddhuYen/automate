@@ -9,9 +9,15 @@ enum SidebarItem: Hashable {
     case run(UUID)
     case thread(UUID)
     case memory(UUID)
+    case files(UUID)
     case messages
     case running
     case unread
+    case reminders
+    case tracks
+    case trackThreads
+    case calendar
+    case email
 }
 
 @MainActor
@@ -26,7 +32,101 @@ final class AppModel {
     var loops: [LoopDefinition] = []
     var runs: [LoopRun] = []
     var loopState = Store.LoopState()
-    var selection: SidebarItem? = .inbox {
+    /// Reminders threads set: texted to your phone as "URGENT: …" when due. Sorted by due time.
+    var reminders: [Reminder] = []
+    /// Goal tracks from `tracks/tracks.json` (see AppModel+Tracks). Empty until that file exists.
+    var tracks: [Track] = []
+    var tracksFileExists = false
+    /// Why the tracks file couldn't be read (the last good copy stays on screen).
+    var tracksError: String?
+    var tracksUpdated: String?
+    /// The track open on the Tracks page; nil = the overview.
+    var openTrackId: String? {
+        didSet { if openTrackId != oldValue { openTrackPath = [] } }
+    }
+    /// The goal shown inside the open track (its id path; [] = the whole track).
+    var openTrackPath: [String] = []
+    /// A task a link or "Show in track" pointed at: highlighted in its level's list (id path inside openTrackId).
+    var highlightTrackPath: [String]?
+    /// The tracks file's format version (the note threads get describes it).
+    var tracksVersion = 2
+    /// Some tracks still use the version 1 layout (milestones → tasks).
+    var tracksHaveV1 = false
+    /// The track chat docked beside the Tracks page (a thread id); nil = closed.
+    var trackChatId: UUID?
+    /// Every change track chats made (`track-changes/`), oldest first: their cards and Undo.
+    var trackChanges: [TrackChange] = []
+    @ObservationIgnored var trackChangesLoaded = false
+    @ObservationIgnored var seenTrackChangeStatus: [UUID: TrackChange.Status] = [:]
+    /// Lint results for the tracks in use (version 2 ones), by track id.
+    var trackLint: [String: TrackLint.Report] = [:]
+    /// Proposed tracks in tracks/staging/, newest first.
+    var trackProposals: [TrackProposal] = []
+    @ObservationIgnored var stagingFingerprint: String?
+    /// The New track / Re-plan sheet.
+    var architectDraft: ArchitectDraft?
+    /// Evidence readings and the Looks-done / Looks-new queues (evidence.json).
+    var evidence = EvidenceState()
+    var evidenceRunning = false
+    /// The Waiting On… sheet.
+    var waitingDraft: WaitingDraft?
+    /// The calendar as last read, the plan made from it, and capacity warnings (AppModel+Scheduler).
+    var calendarSnapshot: CalendarSnapshot?
+    var schedule = ScheduleState()
+    var planSuggestions: [PlanSuggestion] = []
+    var planUnplaced: [Unplaced] = []
+    var capacityWarnings: [CapacityWarning] = []
+    var calendarFetchRunning = false
+    var calendarWriteRunning = false
+    /// A full calendar read asked for by a thread/loop write that couldn't be applied directly (debounced).
+    @ObservationIgnored var calendarReadRequest: Task<Void, Never>?
+    /// The Estimate… sheet.
+    var estimateDraft: EstimateDraft?
+    /// The Add / Edit sheet for a track, goal or task, and a goal waiting for Delete in the alert (AppModel+TrackEdit).
+    var nodeEditDraft: NodeEditDraft?
+    var nodeDeleteRequest: NodeDeleteRequest?
+    /// Today's crossed-off task-less blocks, skips and the pulled-forward task (today.json).
+    var dayLog = DayLog(day: "")
+    /// The bottom-up day plan: every goal's and track's list, and the planned day (bids.json, AppModel+Bids).
+    var bidCache = BidCache()
+    var replanRunning = false
+    var replanStatus: String?
+    var replanError: String?
+    @ObservationIgnored var replanRequest: Task<Void, Never>?
+    /// Stand-in for the plan's model runs (DEBUG checks); nil = real claude.
+    @ObservationIgnored var bidRunnerOverride: BidRunner?
+    /// The Edit Priorities sheet.
+    var prioritiesOpen = false
+    /// Gmail drafts being written (node addresses).
+    var draftRunning: Set<String> = []
+    #if DEBUG
+    @ObservationIgnored var sentEveningTexts: [String] = []
+    @ObservationIgnored var sentNudges: [String] = []
+    @ObservationIgnored var freedOnCalendar: [String] = []
+    #endif
+    /// The "Missed: when instead?" sheet for a moment.
+    var missedMoment: EvidenceState.LooksDone?
+    var evidenceBatchRunning = false
+    /// Stand-in outside world for checks (DEBUG self-tests); nil = the real one.
+    @ObservationIgnored var evidenceIO: EvidenceIO?
+    /// Size of a node's notes when a loop run started, to tell whether the run wrote a note.
+    @ObservationIgnored var loopNodeNotesBefore: [UUID: (NodeAddress, Int)] = [:]
+    /// What you sent the Automate Inbox (newest last) and what it did.
+    var captures: [Capture] = []
+    /// The Automate Inbox thread (one, reused).
+    var captureThreadId: UUID? = AppDefaults.shared.string(forKey: "captureThreadId").flatMap(UUID.init) {
+        didSet { AppDefaults.shared.set(captureThreadId?.uuidString, forKey: "captureThreadId") }
+    }
+    /// A fold of the calendar-chat memory is running (AppModel+CalendarChat).
+    @ObservationIgnored var calendarMemoryFolding = false
+    @ObservationIgnored var tracksStamp: TracksStamp?
+    @ObservationIgnored var tracksWatchers: [String: DispatchSourceFileSystemObject] = [:]
+    /// The email board (`mail/mail.json`, see AppModel+Mail); nil until that file exists.
+    var mail: MailBoard.File?
+    var mailError: String?
+    @ObservationIgnored var mailStamp: TracksStamp?
+    @ObservationIgnored var mailWatchers: [String: DispatchSourceFileSystemObject] = [:]
+    var selection: SidebarItem? = .calendar {
         didSet { if case let .thread(id)? = selection, unreadThreadIds.contains(id) { unreadThreadIds.remove(id) } }
     }
     /// Threads that finished while you were looking at something else.
@@ -49,11 +149,52 @@ final class AppModel {
     var runningThreadIds: Set<UUID> = [] {
         didSet { updateSleepAssertion() }
     }
+    /// Running threads whose turn already answered (a result came in, nothing since): claude only stays alive for
+    /// background tasks (`threadBackgroundTasks`), and wakes up again when one of them finishes.
+    var repliedThreadIds: Set<UUID> = []
+    /// The background tasks each running thread's claude is waiting on.
+    var threadBackgroundTasks: [UUID: [ClaudeBackgroundTask]] = [:]
+    /// Running threads whose claude still takes more messages (its input is open): while it waits on background
+    /// tasks, what you send goes straight in and is answered, instead of waiting for the tasks to finish.
+    var talkableThreadIds: Set<UUID> = []
+    /// Messages sent into a running claude that it hasn't started on yet (no echo yet), oldest first.
+    @ObservationIgnored var sentIntoRun: [UUID: [QueuedMessage]] = [:]
+
+    /// A message sent now goes into the running claude and is answered while it waits on background tasks.
+    func canSendIntoRun(_ id: UUID) -> Bool {
+        isWaitingOnBackground(id) && talkableThreadIds.contains(id) && (sentIntoRun[id] ?? []).isEmpty
+    }
+
+    #if DEBUG
+    /// Every thread answer delivered (phone/notification), for `--bgtest`.
+    @ObservationIgnored var deliveredReplies: [(UUID, String)] = []
+    /// Morning tracks texts sent, for `--morningtest`.
+    @ObservationIgnored var sentMorningTexts: [String] = []
+    #endif
+
+    /// The thread's answer is in, but claude is still running background tasks.
+    func isWaitingOnBackground(_ id: UUID) -> Bool {
+        runningThreadIds.contains(id) && repliedThreadIds.contains(id)
+    }
     var banner: String?
-    /// Subscription usage from Claude's latest reply.
+    /// Claude Code's sign-in stopped working (a run failed with a sign-in error). Until a run works again, Automate
+    /// starts nothing on its own: waiting messages stay queued, loops are held, failures aren't passed to coordinators.
+    var signedOut = false
+    /// When that happened. Only a run started after it proves sign-in works again (one started before may still be
+    /// running on its old token).
+    @ObservationIgnored var signedOutSince = Date.distantPast
+    /// The thread whose waiting message is being tried after you pressed Try Again; the rest follow only if it works.
+    @ObservationIgnored var signInProbe: UUID?
+    /// Subscription usage limits: the latest reading of each window Claude has reported.
     var usage: [UsageWindow] = [] {
         didSet { if let data = try? JSONEncoder().encode(usage) { AppDefaults.shared.set(data, forKey: "usage") } }
     }
+    /// Which Claude account runs use, when each ran out, and each one's usage (AppModel+Accounts).
+    var accountSwitch = AccountSwitch.loadSaved() {
+        didSet { if accountSwitch != oldValue { saveAccountSwitch() } }
+    }
+    /// Who the second account's folder is signed in as (nil = not checked, or no folder).
+    var secondAuth: ClaudeAuth?
     /// Messages you sent while Claude was still busy in that thread; they go out one at a time.
     var queuedMessages: [UUID: [QueuedMessage]] = [:]
     /// Unsent composer text per thread, so switching threads doesn't lose it.
@@ -73,6 +214,8 @@ final class AppModel {
     /// Asks before removing a project (it deletes the project's threads).
     var confirmRemoveProject: Project?
     let messaging = MessagingHub()
+    /// Settings → Connections: MCP servers, connectors and APIs.
+    let connections = ConnectionsModel()
 
     struct QueuedMessage: Identifiable, Hashable {
         let id = UUID()
@@ -136,7 +279,7 @@ final class AppModel {
     @ObservationIgnored private var wasHeld = false
 
     var settings: AppSettings {
-        didSet { saveSettings() }
+        didSet { UserName.current = settings.userName; saveSettings() }
     }
 
     @ObservationIgnored private var threadSessions: [UUID: ClaudeSession] = [:]
@@ -153,6 +296,7 @@ final class AppModel {
         } else {
             settings = AppSettings()
         }
+        UserName.current = settings.userName
         if let data = AppDefaults.shared.data(forKey: "usage"),
            let u = try? JSONDecoder().decode([UsageWindow].self, from: data) {
             usage = u
@@ -173,12 +317,29 @@ final class AppModel {
 
         projects = store.loadProjects()
         threads = store.loadThreads()
-        let threadIds = Set(threads.map(\.id))
+        // Helper threads (handed a task by a coordinator) never count as unread: the coordinator reports for them.
+        let threadIds = Set(threads.filter { $0.reportsTo == nil }.map(\.id))
         if !unreadThreadIds.isSubset(of: threadIds) { unreadThreadIds.formIntersection(threadIds) }
         store.pruneRuns(olderThan: 90)
         store.emptyTrash(olderThan: 30)
         runs = store.loadRuns()
         loopState = store.loadState()
+        reminders = store.loadReminders()
+        captures = Captures.pruned(store.loadCaptures())
+        evidence = store.loadEvidence()
+        calendarSnapshot = store.loadCalendar()
+        dayLog = store.loadDayLog() ?? DayLog(day: "")
+        schedule = store.loadSchedule()
+        bidCache = store.loadBids()
+        _ = store.loadPriorities() // made from the template the first time
+        // Captures that were waiting or being processed when Automate quit: their queued message is gone.
+        for i in captures.indices where captures[i].status == .waiting || captures[i].status == .processing {
+            captures[i].status = .failed
+            captures[i].error = "Automate quit before it was done. Send it again."
+        }
+        reloadTracks(force: true)
+        watchTracks()
+        reloadMail(force: true)
 
         // Anything still "running" was interrupted when Automate last quit.
         for i in runs.indices where runs[i].status == .running {
@@ -227,6 +388,7 @@ final class AppModel {
 
         locateClaude { [weak self] in
             self?.fire(.launch)
+            self?.resumeAfterRestart()
             self?.tick()
             // Links that arrived while Automate was starting up.
             let pending = self?.pendingURLActions ?? []
@@ -254,6 +416,7 @@ final class AppModel {
 
     /// Make sure runs use your subscription, not a pay-per-use API key.
     func checkAuth() {
+        refreshSecondAccount()
         guard let location = claude else { return }
         Task.detached {
             let a = ClaudeAuth.check(location)
@@ -283,6 +446,7 @@ final class AppModel {
     // MARK: - Loops
 
     func reloadLoops() {
+        defer { updateLoopTrackPauses() }
         loops = store.loadLoops(projects: projects)
         loopsVersion += 1
         let now = Date()
@@ -376,6 +540,96 @@ final class AppModel {
             imported = true
         }
         if imported { reloadLoops() }
+    }
+
+    // MARK: - Reminders
+
+    var upcomingReminders: [Reminder] { reminders.filter { $0.sentAt == nil } }
+
+    /// Take in reminders threads wrote (in `reminders-new/`). Each is noted in its thread so you see it was set.
+    func importIncomingReminders() {
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(at: store.incomingRemindersDir, includingPropertiesForKeys: [.creationDateKey])) ?? []
+        guard !files.isEmpty else { return }
+        var changed = false
+        for file in files where file.pathExtension == "md" {
+            guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            let created = (try? file.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
+            try? fm.removeItem(at: file)
+            let name = file.deletingPathExtension().lastPathComponent
+            switch Reminders.parse(text, name: name, created: created) {
+            case .success(let request):
+                Reminders.apply(request, to: &reminders)
+                changed = true
+                switch request {
+                case .set(let r):
+                    note("⏰ Reminder set for \(Self.reminderTime(r.due)): \(r.text)", in: r.threadId)
+                case .cancel(let name, let threadId):
+                    note("⏰ Reminder \"\(name)\" cancelled", in: threadId)
+                }
+            case .failure(let error):
+                let threadId = Frontmatter.parse(text).0["thread"]?.string.flatMap { UUID(uuidString: $0) }
+                let message = "Couldn't set the reminder \"\(name)\": \(error.message)."
+                if threadId.flatMap({ id in threads.first { $0.id == id } }) != nil { note(message, in: threadId, error: true) }
+                else { banner = message }
+            }
+        }
+        if changed { pruneSentReminders(); store.saveReminders(reminders) }
+    }
+
+    /// Text every reminder that's due (late ones too, e.g. after the Mac slept), as "URGENT: …". Not held for
+    /// quiet hours: you asked to be nudged then.
+    private func sendDueReminders() {
+        let now = Date()
+        guard reminders.contains(where: { $0.sentAt == nil && $0.due <= now }) else { return }
+        for i in reminders.indices where reminders[i].sentAt == nil && reminders[i].due <= now {
+            let r = reminders[i]
+            reminders[i].sentAt = now
+            let text = Reminders.phoneText(r, now: now)
+            var m = OutgoingMessage(text: text)
+            if let id = r.threadId, threads.contains(where: { $0.id == id }) { m.threadId = id } // reply = continue it
+            messaging.send(m)
+            Notifier.shared.post(title: "URGENT reminder", body: r.text, targetId: m.threadId?.uuidString ?? "",
+                                 needsApproval: false, isThread: m.threadId != nil)
+            note("⏰ Reminder sent: \(r.text)", in: m.threadId)
+        }
+        pruneSentReminders()
+        store.saveReminders(reminders)
+    }
+
+    func cancelReminder(_ id: UUID) {
+        reminders.removeAll { $0.id == id }
+        store.saveReminders(reminders)
+    }
+
+    private func pruneSentReminders() {
+        let cutoff = Date().addingTimeInterval(-Reminders.keepSent)
+        reminders.removeAll { ($0.sentAt ?? .distantFuture) < cutoff }
+    }
+
+    /// "5:30 PM" today, else "Sat Nov 15, 9:00 AM".
+    static func reminderTime(_ date: Date) -> String {
+        date.formatted(Calendar.current.isDateInToday(date) ? .dateTime.hour().minute()
+                       : .dateTime.weekday().month().day().hour().minute())
+    }
+
+    /// A one-line note at the end of a thread's transcript (nothing if there's no such thread).
+    /// While the thread is running it waits for the turn to end, so it can't land in the middle of a streamed reply.
+    private func note(_ text: String, in threadId: UUID?, error: Bool = false) {
+        guard let threadId, threads.contains(where: { $0.id == threadId }) else { return }
+        let item = TranscriptItem(kind: error ? .error : .info, text: text, isError: error)
+        if runningThreadIds.contains(threadId) {
+            pendingNotes[threadId, default: []].append(item)
+        } else {
+            updateThread(threadId) { $0.items.append(item) }
+        }
+    }
+
+    @ObservationIgnored private var pendingNotes: [UUID: [TranscriptItem]] = [:]
+
+    private func flushPendingNotes(for threadId: UUID) {
+        guard let items = pendingNotes.removeValue(forKey: threadId), !items.isEmpty else { return }
+        updateThread(threadId) { $0.items.append(contentsOf: items) }
     }
 
     /// Write a loop file from inside Automate (blank loop, the wizard), which skips the new-file review.
@@ -484,6 +738,7 @@ final class AppModel {
 
     /// Why loops aren't starting on their own right now, if they aren't.
     var loopsHeldReason: String? {
+        if signedOut { return "Loops held: Claude Code is signed out" }
         if let until = pausedUntil, until > Date() {
             return until == .distantFuture ? "Loops paused" : "Loops paused until \(until.formatted(date: .omitted, time: .shortened))"
         }
@@ -497,10 +752,26 @@ final class AppModel {
 
     func tick() {
         importIncomingLoops()
+        importIncomingReminders()
+        sendDueReminders()
+        reloadTracks()
+        reloadMail()
+        runEvidenceChecksIfDue()
+        refreshCalendarIfDue()
+        importReplanRequest()
+        replanDailyIfDue()
+        askPassedMoments()
+        runFollowUpClocks()
+        sendDueNudges()
+        sendEveningIfDue()
+        ensureTreeSnapshot()
+        sendWeeklyReviewIfDue()
+        sendTracksMorningIfDue()
         sendScheduledMessages()
         messaging.flushHeld()
         wakeSnoozedRuns()
         sendDailyDigestIfDue()
+        chooseAccount() // back to the main account once its limit has reset
         let fp = store.loopsFingerprint(projects: projects)
         if fp != loopsFingerprint { reloadLoops() }
         if let until = pausedUntil, until <= Date() { pausedUntil = nil }
@@ -538,6 +809,8 @@ final class AppModel {
 
     /// Runs that start on their own go through the loop's `check:` first: Claude runs only if its output changed.
     func enqueueAutomatic(_ loop: LoopDefinition, trigger: RunTrigger) {
+        // Its node is done, dropped, not needed or parked: it waits until the node reopens.
+        if loopState.trackPaused?[loop.id] != nil { return }
         if LoopScheduler.hitDailyLimit(loop, runs: runs, now: Date()) {
             // Skip this slot (don't let it fire the moment the day rolls over).
             loopState.lastRun[loop.id] = Date()
@@ -708,6 +981,31 @@ final class AppModel {
             request.appendSystemPrompt = (request.appendSystemPrompt ?? "") + "\n\nThe user's standing instructions:\n" + about
         }
         if let project = project(atPath: request.cwd.path) { attachMemory(of: project, to: &request) }
+        // Loops that may act keep tracks.json current too ("ask" loops and dry runs only look until approved).
+        let mayAct = parent != nil || (trigger != .test && loop.autonomy != .ask)
+        // A loop that serves a node: its context in the message (notes may hold web text: never the system prompt),
+        // and where to write what it finds.
+        if parent == nil, let a = loop.track.flatMap(NodeAddress.init), let brief = nodeBrief(a) {
+            request.prompt += "\n\n<track-node>\n" + brief + "\n</track-node>"
+            if mayAct {
+                request.appendSystemPrompt = (request.appendSystemPrompt ?? "") + "\n\n"
+                    + TrackContext.nodePrompt(address: a, title: tracks.node(at: a)?.title ?? a.description,
+                                              notesFile: NodeNotes.file(for: a, in: store.tracksNotesDir), isLoop: true)
+                if !request.addDirs.contains(store.tracksDir) { request.addDirs.append(store.tracksDir) }
+                loopNodeNotesBefore[run.id] = (a, NodeNotes.size(at: a, in: store.tracksNotesDir))
+            }
+        }
+        if loop.router, parent == nil, tracksFileExists {
+            request.prompt += "\n\n<tracks-outline>\n" + Router.outline(tracks) + "\n</tracks-outline>"
+            request.appendSystemPrompt = (request.appendSystemPrompt ?? "") + "\n\n" + Router.systemPrompt()
+        }
+        if mayAct, !loop.router, tracksFileExists, settings.tracksAutoUpdate {
+            request.appendSystemPrompt = (request.appendSystemPrompt ?? "") + "\n\n"
+                + Tracks.loopPrompt(file: store.tracksFile, version: tracksVersion, app: Self.automateBinary, hasV1: tracksHaveV1)
+            request.addDirs.append(store.tracksDir)
+        }
+        // Connected APIs (Settings → Connections). Servers' tools follow the loop's own allowed_tools.
+        connections.apply(to: &request, allowServerTools: false)
         request.streamText = settings.streamReplies
         run.workingDirectory = request.cwd.path
 
@@ -731,13 +1029,22 @@ final class AppModel {
         notesBefore[run.id] = LineDiff.snapshot(dataDir)
         let runId = run.id
         let isFollowUp = parent != nil
+        let retryTrigger = run.trigger
 
         Task { @MainActor in
             var outcome = TranscriptReducer.Outcome()
             var lastSave = Date()
+            var calendarWatch = CalendarWrites.Watcher()
+            var calendarNeedsRead = false
             for await event in session.events {
-                if case let .usage(windows) = event { self.usage = windows }
+                if case let .usage(windows) = event { self.noteUsage(windows, from: session) }
                 if case let .skills(names) = event, names != self.knownSkills { self.knownSkills = names }
+                if let change = calendarWatch.observe(event), self.applyCalendarChange(change) { calendarNeedsRead = true }
+                // A track chat's edit (applied or rolled back): its card shows at once.
+                if case let .toolResult(_, text, _) = event, TrackChat.changeId(in: text) != nil {
+                    self.reloadTracks()
+                    self.reloadTrackChanges()
+                }
                 guard let i = self.runs.firstIndex(where: { $0.id == runId }) else { continue }
                 TranscriptReducer.apply(event, to: &self.runs[i].items, outcome: &outcome)
                 if let sid = outcome.sessionId { self.runs[i].sessionId = sid }
@@ -747,13 +1054,19 @@ final class AppModel {
                     lastSave = Date()
                 }
             }
+            if calendarNeedsRead { self.requestCalendarRead() }
+            // This account ran out (or the second one's sign-in expired): run the loop again on the other one.
+            let otherAccount = !isFollowUp && outcome.isError && !session.wasCancelled
+                && self.switchAccountAfterFailure(session, errorText: outcome.finalText ?? "")
             self.finishRun(runId, loop: loop, outcome: outcome,
-                           cancelled: session.wasCancelled && !session.timedOut, isFollowUp: isFollowUp)
+                           cancelled: session.wasCancelled && !session.timedOut, isFollowUp: isFollowUp,
+                           accountSwitched: otherAccount, onAgy: session.isAgy)
+            if otherAccount { self.enqueue(loop, trigger: retryTrigger) }
         }
     }
 
     private func finishRun(_ runId: UUID, loop: LoopDefinition, outcome: TranscriptReducer.Outcome,
-                           cancelled: Bool, isFollowUp: Bool) {
+                           cancelled: Bool, isFollowUp: Bool, accountSwitched: Bool = false, onAgy: Bool = false) {
         runSessions[runId] = nil
         defer {
             drainQueue()
@@ -761,7 +1074,21 @@ final class AppModel {
         }
         guard let i = runs.firstIndex(where: { $0.id == runId }) else { return }
 
-        let text = outcome.finalText ?? ""
+        var text = outcome.finalText ?? ""
+        // The email router: apply its <router-events> (not for dry runs or follow-ups), and keep only the report.
+        // Any other loop that wrote such a block anyway: drop it, never text it raw.
+        if loop.router {
+            text = routeEmail(text, apply: !isFollowUp && runs[i].trigger != .test && !outcome.isError && !cancelled)
+        } else if text.contains(Router.open) {
+            text = Router.extract(text).report
+        }
+        // (A Gemini/agy run's sign-in trouble isn't Claude's: it doesn't hold everything else.)
+        let signInFailed = !accountSwitched && !onAgy && !cancelled && outcome.isError && SignInHold.isSignInProblem(text)
+        if signInFailed {
+            holdForSignIn(targetId: runId.uuidString, isThread: false)
+        } else if !cancelled, !outcome.isError {
+            signInWorksAgain(provenBy: runs[i].startedAt)
+        }
         let status: RunStatus
         if cancelled {
             status = .cancelled
@@ -786,6 +1113,14 @@ final class AppModel {
             }
         }
         store.save(runs[i])
+        // A run that acted for its node but left no note there: Automate writes a short one from its summary.
+        if let (a, before) = loopNodeNotesBefore.removeValue(forKey: runId), status == .succeeded,
+           NodeNotes.size(at: a, in: store.tracksNotesDir) == before {
+            let plain = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+            try? NodeNotes.append(kind: .loop, source: "\(loop.name) (by Automate)",
+                                  body: plain.count > 400 ? String(plain.prefix(399)) + "…" : plain,
+                                  at: a, in: store.tracksNotesDir, title: tracks.node(at: a)?.title)
+        }
         if let fp = pendingFingerprints.removeValue(forKey: loop.id), [.succeeded, .nothingToDo, .needsApproval].contains(status) {
             var prints = loopState.checkFingerprints ?? [:]
             prints[loop.id] = fp
@@ -813,7 +1148,7 @@ final class AppModel {
         case .nothingToDo: shouldNotify = loop.notify == .always
         default: shouldNotify = false
         }
-        if shouldNotify {
+        if shouldNotify, !signInFailed { // the hold already told you once
             let title = status == .needsApproval ? "\(loop.name) needs you" : "\(loop.name): \(status.label)"
             Notifier.shared.post(title: title, body: text.isEmpty ? status.label : RemoteText.plain(text),
                                  targetId: runId.uuidString, needsApproval: status == .needsApproval)
@@ -841,7 +1176,8 @@ final class AppModel {
     static func isTransientFailure(_ run: LoopRun) -> Bool {
         let s = run.summary.lowercased()
         return s.hasPrefix("interrupted") || s.contains("usage limit") || s.contains("rate limit")
-            || s.contains("limit reached") || s.contains("overloaded")
+            || s.contains("limit reached") || s.contains("overloaded") || SignInHold.isSignInProblem(run.summary)
+            || ClaudeAccounts.isLimitError(run.summary)
     }
 
     private func nextApprovalNumber() -> Int {
@@ -961,7 +1297,7 @@ final class AppModel {
     func deleteLoop(_ loop: LoopDefinition) {
         try? FileManager.default.trashItem(at: loop.fileURL, resultingItemURL: nil)
         reloadLoops()
-        selection = .inbox
+        selection = .calendar
     }
 
     func saveLoopText(_ text: String, for loop: LoopDefinition) {
@@ -1077,7 +1413,7 @@ final class AppModel {
         }
         threads.removeAll { $0.projectId == project.id }
         reloadLoops() // its loops stop; their files stay in the folder
-        selection = .inbox // its memory file stays, so re-adding the folder brings it back
+        selection = .calendar // its memory file stays, so re-adding the folder brings it back
     }
 
     @discardableResult
@@ -1160,6 +1496,58 @@ final class AppModel {
         store.save(threads[i])
     }
 
+    /// Whether "Move to Project" applies: threads that run in their own folder (a worktree, a loop's run or
+    /// notes, an imported session outside any project) would lose that folder, so they stay put.
+    func canMoveThread(_ thread: ChatThread) -> Bool {
+        (thread.workingDirectory ?? "").isEmpty && thread.branch == nil
+    }
+
+    /// Move a thread to another project (nil = no project, Automate's research workspace). Its conversation
+    /// continues there: the Claude session is copied to where `--resume` looks for the new folder.
+    func moveThread(_ id: UUID, to project: Project?) {
+        guard let thread = threads.first(where: { $0.id == id }), thread.projectId != project?.id else { return }
+        guard canMoveThread(thread) else {
+            banner = "\"\(thread.title)\" works in its own folder, so it can't move to another project."
+            return
+        }
+        guard !runningThreadIds.contains(id), queuedMessages[id]?.isEmpty ?? true else {
+            banner = "\"\(thread.title)\" is busy; move it once it's done."
+            return
+        }
+        let newFolder = project?.url ?? store.scratchDir
+        if let sid = thread.sessionId {
+            do {
+                try SessionMove.copy(sessionId: sid, toWorkingDirectory: newFolder.standardizedFileURL.path)
+            } catch SessionMove.Failure.notFound {
+                banner = "Couldn't find this thread's Claude session, so it wasn't moved."
+                return
+            } catch {
+                banner = "Couldn't move \"\(thread.title)\": \(error)"
+                return
+            }
+        }
+        let from = self.project(for: thread)?.name ?? "no project"
+        updateThread(id) {
+            $0.projectId = project?.id
+            $0.items.append(TranscriptItem(kind: .info, text: "Moved from \(from) to \(project?.name ?? "no project"). "
+                                           + "Claude now works in \(newFolder.path)."))
+        }
+    }
+
+    /// Open a file named in a reply (or a Files row) in its own Automate window; folders open in Finder.
+    func openFile(_ url: URL) {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            banner = "\(url.path) isn't there any more."
+            return
+        }
+        if isDir.boolValue {
+            if let p = project(atPath: url.path) { selection = .files(p.id) } else { NSWorkspace.shared.open(url) }
+            return
+        }
+        FileWindows.open(url, model: self)
+    }
+
     func deleteThread(_ id: UUID) {
         queuedMessages[id] = nil
         stopThread(id)
@@ -1167,7 +1555,7 @@ final class AppModel {
         store.delete(t)
         threads.removeAll { $0.id == id }
         unreadThreadIds.remove(id)
-        if selection == .thread(id) { selection = .inbox }
+        if selection == .thread(id) { selection = .calendar }
         undo = UndoAction(text: "Deleted \"\(t.title)\"") { [weak self] in
             guard let self, let restored = self.store.restoreThread(id: id) else { return }
             self.threads.insert(restored, at: 0)
@@ -1185,13 +1573,18 @@ final class AppModel {
     /// Send a message in a thread. If Claude is still busy there, it's queued and goes out when it finishes.
     /// `replyVia`: also text Claude's answer to your phone, as a reply to `anchor` (default: the text being handled).
     /// `reportTo`: a coordinator thread handed this out; Claude's answer is sent back there as a message.
+    /// `automatic`: Automate is sending this, not you; while Claude Code is signed out it waits in the queue.
     func send(_ text: String, in threadId: UUID, replyVia: MessageChannel? = nil, anchor: String? = nil,
-              reportTo: UUID? = nil) {
+              reportTo: UUID? = nil, automatic: Bool = false) {
         let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty, let i = threads.firstIndex(where: { $0.id == threadId }) else { return }
         let anchor = replyVia.flatMap { anchor ?? messaging.incomingId(on: $0) }
         if let replyVia, let anchor { messaging.linkIncoming(anchor, on: replyVia, to: .thread(threadId)) }
-        if runningThreadIds.contains(threadId) {
+        if runningThreadIds.contains(threadId), !(automatic && signedOut), reportTo == nil,
+           sendIntoRun(message, in: threadId, replyVia: replyVia, anchor: anchor) {
+            return
+        }
+        if runningThreadIds.contains(threadId) || (automatic && signedOut) {
             queuedMessages[threadId, default: []].append(QueuedMessage(text: message, replyVia: replyVia, anchor: anchor,
                                                                        reportTo: reportTo))
             return
@@ -1207,6 +1600,23 @@ final class AppModel {
             if replyVia == .telegram { messaging.startTyping(for: threadId) }
         }
 
+        // The model moved between Claude Code and agy since the last turn: that CLI can't resume the other's
+        // conversation, so start a new one there and hand it the transcript so far.
+        var resumeId = threads[i].sessionId
+        var handoff = ""
+        if let sid = resumeId {
+            let target = SessionEngine.of(model: threads[i].model)
+            if let owner = SessionEngine.owner(of: sid, saved: threads[i].sessionEngine), owner != target {
+                resumeId = nil
+                handoff = SessionEngine.handoff(items: threads[i].items, from: owner, to: target)
+                threads[i].forkOnNextSend = nil
+                threads[i].items.append(TranscriptItem(kind: .info, text: "Switched from \(owner.label) to \(target.label): "
+                    + "it starts a new conversation and gets this thread's messages so far."))
+            } else if threads[i].sessionEngine == nil, let owner = SessionEngine.owner(of: sid, saved: nil) {
+                threads[i].sessionEngine = owner
+            }
+        }
+        let itemsBefore = threads[i].items.count
         threads[i].items.append(TranscriptItem(kind: .user, text: message))
         if replyVia != nil { threads[i].lastFromPhone = Date() }
         if threads[i].title == "New thread" { threads[i].title = ThreadTitle.make(from: message) }
@@ -1214,17 +1624,17 @@ final class AppModel {
         let thread = threads[i]
         store.save(thread)
 
-        var request = ClaudeRequest(prompt: message, cwd: workingDirectory(for: thread))
-        request.resumeSessionId = thread.sessionId
+        var request = ClaudeRequest(prompt: handoff + message, cwd: workingDirectory(for: thread))
+        request.resumeSessionId = resumeId
         request.model = thread.model
         request.effort = thread.effort
         request.permissionMode = thread.permissionMode
         request.chrome = thread.useChrome ?? false
         request.streamText = settings.streamReplies
-        if thread.forkOnNextSend == true, thread.sessionId != nil {
+        if thread.forkOnNextSend == true, resumeId != nil {
             request.forkSession = true // the flag is cleared once the forked session has started (below)
         }
-        if thread.sessionId == nil { request.sessionName = "Automate: \(thread.title)" }
+        if resumeId == nil { request.sessionName = "Automate: \(thread.title)" }
         let wantsWorktree = thread.useWorktree == true && thread.sessionId == nil && thread.projectId != nil
             && thread.workingDirectory == nil
         if wantsWorktree { request.worktree = "automate-" + thread.id.uuidString.prefix(8).lowercased() }
@@ -1238,6 +1648,44 @@ final class AppModel {
             system.append(LoopWriter.threadPrompt(newLoopsDir: store.incomingLoopsDir, projectPath: project(for: thread)?.path))
             request.addDirs.append(store.incomingLoopsDir)
         }
+        if settings.threadsCanMakeLoops {
+            system.append(Reminders.threadPrompt(dir: store.incomingRemindersDir, threadId: threadId))
+            request.addDirs.append(store.incomingRemindersDir)
+        }
+        if mail != nil {
+            system.append(MailBoard.threadPrompt(file: store.mailFile))
+            request.addDirs.append(store.mailDir)
+        }
+        if tracksFileExists && settings.tracksAutoUpdate {
+            system.append(Tracks.threadPrompt(file: store.tracksFile, version: tracksVersion, app: Self.automateBinary,
+                                              hasV1: tracksHaveV1))
+        }
+        // Filed under a node: where its handoffs go.
+        let nodeAddress = thread.trackNode.flatMap(NodeAddress.init)
+        if let a = nodeAddress {
+            system.append(TrackContext.nodePrompt(address: a, title: tracks.node(at: a)?.title ?? a.description,
+                                                  notesFile: NodeNotes.file(for: a, in: store.tracksNotesDir)))
+        }
+        let notesSizeBefore = nodeAddress.map { NodeNotes.size(at: $0, in: store.tracksNotesDir) } ?? 0
+        // A track chat: its track (as it is now), notes, threads, blocks and its own changes, every turn.
+        if isTrackChat(thread) {
+            reloadTracks()
+            reloadTrackChanges()
+            if let prompt = trackChatSystemPrompt(thread) { system.append(prompt) }
+        }
+        if threadId == captureThreadId {
+            system.append(captureSystemPrompt())
+            captureStarted(message)
+        }
+        // A Calendar-tab thread: the calendar instructions and the shared memory (read now, so it's current).
+        let isCalendarChat = thread.calendarChat == true
+        let calendarMemoryBefore = isCalendarChat ? store.loadCalendarMemory() : ""
+        if isCalendarChat {
+            system.append(calendarChatSystemPrompt())
+            request.addDirs.append(store.calendarChatDir)
+        }
+        // Any thread may propose a track (tracks/staging/), e.g. one started with New Track.
+        request.addDirs.append(store.tracksDir)
         if thread.isCoordinator == true {
             // Your own messages give it a fresh task budget; Automate's (reports, problems) don't.
             if !message.hasPrefix("[Automate]") { dispatchBudget[threadId] = Dispatch.budget }
@@ -1252,7 +1700,18 @@ final class AppModel {
                                                      threads: children,
                                                      budgetLeft: dispatchBudget[threadId] ?? Dispatch.budget))
         }
+        // Its reply goes to your phone: it can send pictures (screenshots) along with it.
+        let mayGoToPhone = reportTo == nil && messaging.isAnyChannelOn
+            && (replyVia != nil || (settings.messaging.sendThreadsWhenAway && UserPresence.isAway))
+        if mayGoToPhone {
+            system.append(PhoneImages.threadPrompt(screenshotsDir: store.screenshotsDir))
+            request.addDirs.append(store.screenshotsDir)
+        }
         if !system.isEmpty { request.appendSystemPrompt = system.joined(separator: "\n\n") }
+        connections.apply(to: &request, allowServerTools: true)
+        // Input stays open, so you can keep talking while it waits on background tasks. Not for coordinators or
+        // handed-out tasks: their answers go back as reports, one per run.
+        request.keepInputOpen = reportTo == nil && thread.isCoordinator != true
         if let project = project(for: thread) { attachMemory(of: project, to: &request) }
         if message.contains(store.attachmentsDir.path) { request.addDirs.append(store.attachmentsDir) }
 
@@ -1272,13 +1731,48 @@ final class AppModel {
         }
         threadSessions[threadId] = session
         runningThreadIds.insert(threadId)
+        if request.keepInputOpen { talkableThreadIds.insert(threadId) }
+        let turnStarted = Date()
 
         Task { @MainActor in
             var outcome = TranscriptReducer.Outcome()
             var lastSave = Date()
+            var startedWork = false
+            // Each answer is delivered (notification, phone) as soon as its result comes in, not when claude exits:
+            // with background tasks running it can stay alive for hours after answering.
+            // A result answers a message when claude echoed one since the last result (`.messageReceived`);
+            // background-task wake-ups aren't echoed. The first prompt counts even if the echo is missing.
+            var answering = true
+            var lastResultDelivered = false
+            // Calendar events this thread creates/updates/deletes go straight into the cached calendar (Today).
+            var calendarWatch = CalendarWrites.Watcher()
+            var calendarNeedsRead = false
             for await event in session.events {
-                if case let .usage(windows) = event { self.usage = windows }
+                if case let .usage(windows) = event { self.noteUsage(windows, from: session) }
                 if case let .skills(names) = event, names != self.knownSkills { self.knownSkills = names }
+                if case .toolUse = event { startedWork = true }
+                if let change = calendarWatch.observe(event), self.applyCalendarChange(change) { calendarNeedsRead = true }
+                // A track chat's edit (applied or rolled back): its card shows at once.
+                if case let .toolResult(_, text, _) = event, TrackChat.changeId(in: text) != nil {
+                    self.reloadTracks()
+                    self.reloadTrackChanges()
+                }
+                if case .result = event, calendarNeedsRead {
+                    calendarNeedsRead = false
+                    self.requestCalendarRead()
+                }
+                switch event {
+                case let .backgroundTasks(tasks):
+                    self.threadBackgroundTasks[threadId] = tasks.isEmpty ? nil : tasks
+                    // The last task finished while claude sat idle: nothing left to wait for.
+                    if tasks.isEmpty, self.repliedThreadIds.contains(threadId) { self.closeInputIfIdle(threadId) }
+                case .messageReceived:
+                    answering = true
+                    if !(self.sentIntoRun[threadId] ?? []).isEmpty { self.sentIntoRun[threadId]!.removeFirst() }
+                    self.repliedThreadIds.remove(threadId)
+                case .text, .textDelta, .toolUse, .toolResult: self.repliedThreadIds.remove(threadId)
+                default: break
+                }
                 guard let idx = self.threads.firstIndex(where: { $0.id == threadId }) else { continue }
                 if wantsWorktree, case let .sessionStarted(_, _, cwd?) = event,
                    URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path != request.cwd.resolvingSymlinksInPath().path,
@@ -1290,16 +1784,70 @@ final class AppModel {
                 }
                 if request.forkSession, case .sessionStarted = event { self.threads[idx].forkOnNextSend = nil }
                 TranscriptReducer.apply(event, to: &self.threads[idx].items, outcome: &outcome)
-                if let sid = outcome.sessionId { self.threads[idx].sessionId = sid }
+                // Claude Code left Fable on its own (its allowance ran out): later turns go to the best Opus.
+                if case let .modelSwitched(from, to, _) = event, from.lowercased().contains("fable") {
+                    let opus = ModelFallback.highestOpus
+                    self.threads[idx].model = opus
+                    if to != opus {
+                        self.threads[idx].items.append(TranscriptItem(kind: .info,
+                            text: "From your next message on, this thread uses \(ClaudeModels.label(for: opus))."))
+                    }
+                }
+                if let sid = outcome.sessionId {
+                    self.threads[idx].sessionId = sid
+                    self.threads[idx].sessionEngine = SessionEngine.of(model: request.model)
+                }
+                if case let .result(text, isError, _, _, _) = event {
+                    self.repliedThreadIds.insert(threadId)
+                    let isAnswer = answering
+                    answering = false
+                    lastResultDelivered = false
+                    // The answer to your message goes out now. Other results come from claude waking up for its
+                    // background tasks (a Monitor can tick every few minutes): only the last of those is sent, when
+                    // the run ends. Errors also wait for the end (sign-in hold, Fable fallback, failure report).
+                    if isAnswer, !isError, !session.wasCancelled, reportTo == nil {
+                        lastResultDelivered = true
+                        self.threads[idx].updatedAt = Date()
+                        self.store.save(self.threads[idx])
+                        lastSave = Date()
+                        self.messaging.stopTyping(for: threadId)
+                        self.deliverThreadReply(threadId, text: text, isError: false, stopped: false,
+                                                replyChannels: self.remoteReplies[threadId] ?? [],
+                                                anchors: self.remoteAnchors[threadId] ?? [:])
+                    }
+                    // Nothing running in the background: let claude exit. Otherwise a message that waited for
+                    // this answer goes in now.
+                    if (self.sentIntoRun[threadId] ?? []).isEmpty {
+                        if self.threadBackgroundTasks[threadId] == nil {
+                            self.closeInputIfIdle(threadId)
+                        } else if let next = self.queuedMessages[threadId]?.first, next.reportTo == nil,
+                                  self.sendIntoRun(next.text, in: threadId, replyVia: next.replyVia, anchor: next.anchor) {
+                            self.queuedMessages[threadId]?.removeFirst()
+                            if self.queuedMessages[threadId]?.isEmpty == true { self.queuedMessages[threadId] = nil }
+                        }
+                    }
+                }
                 if Date().timeIntervalSince(lastSave) > 5 {
                     self.store.save(self.threads[idx])
                     lastSave = Date()
                 }
             }
+            if calendarNeedsRead { self.requestCalendarRead() }
             self.threadSessions[threadId] = nil
             self.runningThreadIds.remove(threadId)
+            self.repliedThreadIds.remove(threadId)
+            self.threadBackgroundTasks[threadId] = nil
+            self.talkableThreadIds.remove(threadId)
+            // The last answer already went out when its result came in (then claude only waited on background tasks).
+            let alreadyDelivered = lastResultDelivered
+            // Sent in, but claude ended before starting on them: they go again as normal messages.
+            if let unanswered = self.sentIntoRun.removeValue(forKey: threadId), !unanswered.isEmpty, !session.wasCancelled {
+                self.queuedMessages[threadId, default: []].insert(contentsOf: unanswered, at: 0)
+            }
             self.messaging.stopTyping(for: threadId)
             self.importIncomingLoops()
+            self.importIncomingReminders()
+            self.flushPendingNotes(for: threadId)
             let replyChannels = self.remoteReplies.removeValue(forKey: threadId) ?? []
             let anchors = self.remoteAnchors.removeValue(forKey: threadId) ?? [:]
             guard let idx = self.threads.firstIndex(where: { $0.id == threadId }) else { return }
@@ -1307,47 +1855,205 @@ final class AppModel {
             self.store.save(self.threads[idx])
             let finalText = outcome.finalText ?? "Finished"
             let stopped = session.wasCancelled
-            if self.selection != .thread(threadId) { self.unreadThreadIds.insert(threadId) }
-            if let coordinator = reportTo {
+            if self.selection != .thread(threadId), self.threads[idx].reportsTo == nil, !alreadyDelivered {
+                self.unreadThreadIds.insert(threadId)
+            }
+            if self.signInProbe == threadId { self.signInProbe = nil }
+            // Claude Code is signed out: sending more would fail the same way. This message goes back to the front
+            // of the queue and nothing else starts until a run works again (see `signInWorksAgain`).
+            // This account's usage ran out (or the second account's sign-in expired) and the other account can
+            // take over: the message goes again there (below), like the Fable fallback.
+            let accountOut = !stopped && outcome.isError && self.switchAccountAfterFailure(session, errorText: finalText)
+            let signInFailed = !accountOut && !session.isAgy && !stopped && outcome.isError
+                && SignInHold.isSignInProblem(finalText)
+            // Out of Fable: switch the thread to the best Opus and send the message again there (below).
+            let fableOut = !accountOut && !stopped && !signInFailed && outcome.isError
+                && ModelFallback.shouldSwitch(model: self.threads[idx].model, errorText: finalText)
+            if accountOut {
+                self.threads[idx].items.append(TranscriptItem(kind: .info,
+                    text: ClaudeAccounts.switchedNote(to: self.accountName(self.accountSwitch.active))))
+                self.store.save(self.threads[idx])
+                let again = QueuedMessage(text: ClaudeAccounts.resend(message, startedWork: startedWork),
+                                          replyVia: replyVia, anchor: anchor, reportTo: reportTo)
+                self.queuedMessages[threadId, default: []].insert(again, at: 0)
+            }
+            if fableOut {
+                let opus = ModelFallback.highestOpus
+                self.threads[idx].model = opus
+                self.threads[idx].items.append(TranscriptItem(kind: .info, text: ModelFallback.switchedNote(to: opus)))
+                self.store.save(self.threads[idx])
+                let again = QueuedMessage(text: ModelFallback.resend(message, startedWork: startedWork, to: opus),
+                                          replyVia: replyVia, anchor: anchor, reportTo: reportTo)
+                self.queuedMessages[threadId, default: []].insert(again, at: 0)
+            }
+            if !fableOut && !accountOut && !signInFailed {
+                if threadId == self.captureThreadId {
+                    self.captureFinished(message, reply: finalText, failed: outcome.isError, stopped: stopped)
+                }
+                if isCalendarChat, !stopped || startedWork {
+                    self.finishCalendarTurn(threadId: threadId, message: message, memoryBefore: calendarMemoryBefore,
+                                            answer: finalText, failed: outcome.isError)
+                }
+                if let a = nodeAddress, !stopped || startedWork {
+                    self.writeFallbackHandoff(threadId: threadId, address: a, notesSizeBefore: notesSizeBefore,
+                                              newItems: Array(self.threads[idx].items.dropFirst(itemsBefore)),
+                                              answer: finalText, failed: outcome.isError)
+                }
+            }
+            if fableOut || accountOut {
+                // Nothing to report yet: the same turn carries on with Opus / the other account.
+            } else if signInFailed {
+                let again = QueuedMessage(text: SignInHold.resend(message, startedWork: startedWork), replyVia: replyVia,
+                                          anchor: anchor, reportTo: reportTo)
+                self.queuedMessages[threadId, default: []].insert(again, at: 0)
+                self.holdForSignIn(targetId: threadId.uuidString, isThread: true)
+                if !replyChannels.isEmpty {
+                    self.messaging.send(OutgoingMessage(text: "⚠️ " + Self.signedOutPhoneText, inReplyTo: anchors),
+                                        via: Array(replyChannels))
+                }
+            } else if let coordinator = reportTo {
                 // A handed-out task: the answer goes back to the coordinator, which tells you (no ping per task).
                 let t = self.threads[idx]
                 self.send(Dispatch.report(title: t.title, threadId: threadId, project: self.project(for: t)?.name,
                                           text: finalText, stopped: stopped, failed: outcome.isError),
-                          in: coordinator)
-            } else if !replyChannels.isEmpty {
-                let reply = stopped ? "⏹ Stopped." : RemoteText.plain(finalText)
-                self.messaging.send(OutgoingMessage(text: (outcome.isError && !stopped ? "⚠️ " : "") + reply, isChatReply: true,
-                                                    markdown: stopped || outcome.isError ? nil : finalText, threadId: threadId,
-                                                    inReplyTo: anchors),
-                                    via: Array(replyChannels))
-            } else if self.settings.messaging.sendThreadsWhenAway, UserPresence.isAway, !stopped {
-                self.messaging.send(OutgoingMessage(text: "💬 \(self.threads[idx].title)\n\n" + RemoteText.clip(RemoteText.plain(finalText), limit: 1500),
-                                                    unsolicited: true, threadId: threadId))
+                          in: coordinator, automatic: true)
+            } else if !alreadyDelivered {
+                self.deliverThreadReply(threadId, text: finalText, isError: outcome.isError, stopped: stopped,
+                                        replyChannels: replyChannels, anchors: anchors)
             }
             if self.threads[idx].isCoordinator == true { self.startDispatchedTasks(from: threadId) }
-            if reportTo == nil, self.settings.notifyWhenThreadFinishesInBackground, !NSApp.isActive {
-                Notifier.shared.post(title: self.threads[idx].title,
-                                     body: RemoteText.plain(finalText),
-                                     targetId: threadId.uuidString, needsApproval: false, isThread: true)
-            }
             // Stopping also drops anything queued; otherwise send the next queued message.
             if stopped {
                 let dropped = self.queuedMessages.removeValue(forKey: threadId) ?? []
                 for channel in Set(dropped.compactMap(\.replyVia)) {
                     self.messaging.send("⏹ Stopped, so your queued messages weren't sent.", via: [channel])
                 }
-            } else if var queue = self.queuedMessages[threadId], !queue.isEmpty {
-                let next = queue.removeFirst()
-                self.queuedMessages[threadId] = queue.isEmpty ? nil : queue
-                self.send(next.text, in: threadId, replyVia: next.replyVia, anchor: next.anchor, reportTo: next.reportTo)
-                // If that couldn't start, nothing will drain the rest: drop them and say so.
-                if !self.runningThreadIds.contains(threadId), let rest = self.queuedMessages.removeValue(forKey: threadId) {
-                    for channel in Set(rest.compactMap(\.replyVia)) {
-                        self.messaging.send("⚠️ Couldn't send your queued messages; Claude couldn't start.", via: [channel])
-                    }
-                }
+            } else {
+                if !outcome.isError { self.signInWorksAgain(provenBy: turnStarted) } // releases what was waiting
+                // While signed out the queue waits (this turn may have failed for another reason).
+                if !self.signedOut { self.sendNextQueued(in: threadId) }
             }
         }
+    }
+
+    /// A thread's answer: to the phone it was asked from (or to the phone while you're away), and a Mac
+    /// notification if Automate isn't in front. Not for dispatched tasks (they report to their coordinator).
+    private func deliverThreadReply(_ threadId: UUID, text: String, isError: Bool, stopped: Bool,
+                                    replyChannels: Set<MessageChannel>, anchors: [MessageChannel: String]) {
+        guard let idx = threads.firstIndex(where: { $0.id == threadId }) else { return }
+        #if DEBUG
+        deliveredReplies.append((threadId, text))
+        #endif
+        if !replyChannels.isEmpty {
+            let (body, images) = stopped || isError ? (text, [])
+                : PhoneImages.extract(from: text, base: workingDirectory(for: threads[idx]))
+            let reply = stopped ? "⏹ Stopped." : RemoteText.plain(body)
+            var m = OutgoingMessage(text: (isError && !stopped ? "⚠️ " : "") + reply, isChatReply: true,
+                                    markdown: stopped || isError ? nil : body, threadId: threadId,
+                                    inReplyTo: anchors)
+            m.images = images
+            if body.isEmpty, !images.isEmpty { m.text = "📷"; m.markdown = nil }
+            messaging.send(m, via: Array(replyChannels))
+        } else if settings.messaging.sendThreadsWhenAway, UserPresence.isAway, !stopped {
+            let (body, images) = PhoneImages.extract(from: text, base: workingDirectory(for: threads[idx]))
+            var m = OutgoingMessage(text: "💬 \(threads[idx].title)\n\n" + RemoteText.clip(RemoteText.plain(body), limit: 1500),
+                                    unsolicited: true, threadId: threadId)
+            m.images = images
+            messaging.send(m, via: nil)
+        }
+        if selection != .thread(threadId), threads[idx].reportsTo == nil { unreadThreadIds.insert(threadId) }
+        if settings.notifyWhenThreadFinishesInBackground, !NSApp.isActive {
+            Notifier.shared.post(title: threads[idx].title, body: RemoteText.plain(text),
+                                 targetId: threadId.uuidString, needsApproval: false, isThread: true)
+        }
+    }
+
+    /// Into a thread whose claude answered and only waits on background tasks: the message goes straight in and is
+    /// answered now. False (caller queues it) if that claude can't take it: input closed, still busy with your
+    /// last message, or the message needs a folder that run wasn't given (attachments).
+    private func sendIntoRun(_ message: String, in threadId: UUID, replyVia: MessageChannel?, anchor: String?) -> Bool {
+        guard canSendIntoRun(threadId), let session = threadSessions[threadId], session.acceptsInput,
+              !message.contains(store.attachmentsDir.path),
+              let i = threads.firstIndex(where: { $0.id == threadId }), session.send(message) else { return false }
+        sentIntoRun[threadId, default: []].append(QueuedMessage(text: message, replyVia: replyVia, anchor: anchor,
+                                                                 reportTo: nil))
+        // The answer goes where this message came from.
+        remoteReplies[threadId] = replyVia.map { [$0] }
+        remoteAnchors[threadId] = replyVia.flatMap { via in anchor.map { [via: $0] } }
+        if replyVia == .telegram { messaging.startTyping(for: threadId) }
+        repliedThreadIds.remove(threadId)
+        threads[i].items.append(TranscriptItem(kind: .user, text: message))
+        if replyVia != nil { threads[i].lastFromPhone = Date() }
+        threads[i].updatedAt = Date()
+        store.save(threads[i])
+        return true
+    }
+
+    /// Claude is idle with nothing in the background and no message on its way: close its input so it exits.
+    private func closeInputIfIdle(_ threadId: UUID) {
+        guard (sentIntoRun[threadId] ?? []).isEmpty, threadBackgroundTasks[threadId] == nil else { return }
+        threadSessions[threadId]?.closeInput()
+        talkableThreadIds.remove(threadId)
+    }
+
+    /// Send the thread's next waiting message, if it has one and isn't busy.
+    private func sendNextQueued(in threadId: UUID) {
+        guard !runningThreadIds.contains(threadId), var queue = queuedMessages[threadId], !queue.isEmpty else { return }
+        let next = queue.removeFirst()
+        queuedMessages[threadId] = queue.isEmpty ? nil : queue
+        send(next.text, in: threadId, replyVia: next.replyVia, anchor: next.anchor, reportTo: next.reportTo)
+        // If that couldn't start, nothing will drain the rest: drop them and say so.
+        if !runningThreadIds.contains(threadId), let rest = queuedMessages.removeValue(forKey: threadId) {
+            for channel in Set(rest.compactMap(\.replyVia)) {
+                messaging.send("⚠️ Couldn't send your queued messages; Claude couldn't start.", via: [channel])
+            }
+        }
+    }
+
+    // MARK: - Signed out
+
+    static let signedOutText = "Claude Code's sign-in has expired, so Automate has stopped starting things. "
+        + "In Terminal, run `claude` and use /login, then press Try Again. Waiting messages go out once it works."
+    static let signedOutPhoneText = "Claude Code's sign-in on your Mac has expired, so this is on hold. "
+        + "On the Mac, run `claude` in Terminal and use /login, then press Try Again in Automate (or text me again)."
+
+    /// A run just failed because Claude Code is signed out. Stop starting things, and say so once.
+    private func holdForSignIn(targetId: String, isThread: Bool) {
+        guard !signedOut else { return }
+        signedOut = true
+        signedOutSince = Date()
+        Notifier.shared.post(title: "Claude Code is signed out", body: Self.signedOutText, targetId: targetId,
+                             needsApproval: false, isThread: isThread)
+        let m = settings.messaging
+        if messaging.isAnyChannelOn, m.sendLoopResults || (m.sendThreadsWhenAway && UserPresence.isAway) {
+            messaging.send("⚠️ Claude Code's sign-in on your Mac has expired, so Automate has stopped starting things. "
+                + "On the Mac, run `claude` in Terminal and use /login, then press Try Again in Automate.")
+        }
+    }
+
+    /// A run that started at `provenBy` just worked. If that was after the sign-in failure, sign-in is fine again:
+    /// everything that was waiting goes out.
+    private func signInWorksAgain(provenBy: Date = Date()) {
+        guard signedOut, provenBy >= signedOutSince else { return }
+        signedOut = false
+        signInProbe = nil
+        for id in threads.map(\.id) where !(queuedMessages[id] ?? []).isEmpty { sendNextQueued(in: id) }
+        drainQueue()
+    }
+
+    /// "Try Again" after you've signed in. One waiting message goes first; the rest follow only if it works, so a
+    /// sign-in that's still broken costs one failed run, not one per thread.
+    func tryAgainAfterSignIn(preferring threadId: UUID? = nil) {
+        guard signedOut, signInProbe == nil else { return }
+        let waiting = threads.map(\.id).filter { !(queuedMessages[$0] ?? []).isEmpty && !runningThreadIds.contains($0) }
+        guard let first = threadId.flatMap({ waiting.contains($0) ? $0 : nil }) ?? waiting.first else {
+            // Nothing of yours is waiting (a loop ran into it): let loops start again; the next run shows if it works.
+            signInWorksAgain()
+            return
+        }
+        signInProbe = first
+        sendNextQueued(in: first)
+        if !runningThreadIds.contains(first) { signInProbe = nil } // it couldn't start
     }
 
     /// Start the tasks a coordinator thread wrote to its outbox (see `Dispatch`): new threads in the named projects,
@@ -1375,7 +2081,9 @@ final class AppModel {
                 left -= 1 // so a coordinator that keeps writing broken files still runs out
                 continue
             }
-            for task in tasks {
+            for var task in tasks {
+                // A track chat's work sessions are filed under its node unless it named one.
+                if task.track == nil, task.thread == nil, isTrackChat(coordinator) { task.track = coordinator.trackNode }
                 guard left > 0 else {
                     problems.append("\(name): not started, no tasks left until the user writes to you")
                     continue
@@ -1398,13 +2106,32 @@ final class AppModel {
                         projectId = p.id
                     }
                     target = createThread(projectId: projectId, select: false)
+                    // Filed under a node of a track in this project: it runs in that goal's folder.
+                    let folder = task.track.flatMap(NodeAddress.init).flatMap { a -> URL? in
+                        guard let t = tracks.track(for: a), let p = trackProject(t), p.id == projectId else { return nil }
+                        return nodeFolder(a)
+                    }
                     updateThread(target) {
+                        if let folder { $0.workingDirectory = folder.path; $0.useWorktree = nil }
+                        // Same model and effort as the coordinator that started it (not the project's defaults);
+                        // you can still change them in the new thread.
+                        $0.model = coordinator.model
+                        $0.effort = coordinator.effort
                         $0.reportsTo = coordinatorId
+                        $0.trackNode = task.track
                         if let title = task.title { $0.title = String(title.prefix(80)) }
                         $0.items.append(TranscriptItem(kind: .info, text: "Started by the coordinator thread \"\(coordinator.title)\". Each answer goes back there."))
                     }
                 }
-                send(task.message, in: target, reportTo: coordinatorId)
+                var message = task.message
+                if task.thread == nil, let a = task.track.flatMap(NodeAddress.init), let brief = nodeBrief(a) {
+                    message += "\n\n---\n" + brief
+                    // A task handed out for its node: the Tracks page's button opens this thread from now on.
+                    if let n = tracks.node(at: a), n.isTask, n.threadId == nil {
+                        editTracks { try Tracks.setThread(target, track: a.track, path: a.path, in: &$0) }
+                    }
+                }
+                send(message, in: target, reportTo: coordinatorId, automatic: true)
                 if let t = threads.first(where: { $0.id == target }) {
                     let place = project(for: t)?.name ?? "research"
                     updateThread(coordinatorId) {
@@ -1417,7 +2144,7 @@ final class AppModel {
         guard !problems.isEmpty else { return }
         let text = "[Automate] Some tasks weren't started:\n" + problems.map { "- " + $0 }.joined(separator: "\n")
         if left > 0 {
-            send(text, in: coordinatorId)
+            send(text, in: coordinatorId, automatic: true)
         } else {
             updateThread(coordinatorId) { $0.items.append(TranscriptItem(kind: .info, text: text, isError: true)) }
         }
@@ -1548,6 +2275,7 @@ final class AppModel {
         var thread = ChatThread(title: String(s.title.prefix(80)), projectId: project?.id, model: settings.defaultModel,
                                 effort: settings.defaultEffort, permissionMode: settings.defaultPermission)
         thread.sessionId = s.id
+        thread.sessionEngine = .claude
         if project == nil { thread.workingDirectory = s.cwd }
         let items = SessionImport.transcript(s.file)
         thread.items = [TranscriptItem(kind: .info, text: "Continuing a Claude Code session from \(s.cwd)"
@@ -1565,6 +2293,7 @@ final class AppModel {
                               effort: original.effort, permissionMode: original.permissionMode)
         copy.workingDirectory = original.workingDirectory
         copy.sessionId = original.sessionId
+        copy.sessionEngine = original.sessionEngine
         copy.forkOnNextSend = original.sessionId != nil ? true : nil
         copy.useChrome = original.useChrome
         copy.items = original.items + [TranscriptItem(kind: .info, text: "Duplicated from \"\(original.title)\". Changes from here on don't affect the original.")]
@@ -1606,7 +2335,7 @@ final class AppModel {
             for m in thread.scheduled ?? [] where m.date <= now {
                 guard claude != nil else { return } // try again on a later tick (e.g. while claude is still being found)
                 unschedule(m.id, in: thread.id)
-                send(m.text, in: thread.id)
+                send(m.text, in: thread.id, automatic: true)
             }
         }
     }
@@ -1671,11 +2400,18 @@ final class AppModel {
             case "loop": if let id { selection = .loop(id) }
             case "thread": if let id = id.flatMap(UUID.init) { selection = .thread(id) }
             case "run": if let id = id.flatMap(UUID.init) { selection = .run(id) }
+            case "tracks": openTrackId = nil; selection = .tracks
+            case "email", "mail": selection = .email
+            case "today", "calendar": selection = .calendar
             default: selection = .inbox
             }
             showMainWindow()
         case .quickAsk:
             QuickAsk.shared.show()
+        case let .track(address):
+            reloadTracks()
+            openNode(address)
+            showMainWindow()
         }
     }
 

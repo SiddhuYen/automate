@@ -11,6 +11,8 @@ public enum AutomateURL: Equatable, Sendable {
     case run(loop: String)
     case open(page: String, id: String?)
     case quickAsk
+    /// automate://track/<track>/<id>/…: open that level on the Tracks page (read-only, safe from any page).
+    case track(address: String)
 
     public static func parse(_ url: URL) -> AutomateURL? {
         guard url.scheme?.lowercased() == "automate" else { return nil }
@@ -32,6 +34,9 @@ public enum AutomateURL: Equatable, Sendable {
         case "open":
             guard let page = parts.first?.lowercased() else { return .open(page: "inbox", id: nil) }
             return .open(page: page, id: parts.dropFirst().first)
+        case "track", "tracks":
+            let address = parts.joined(separator: "/")
+            return address.isEmpty ? .open(page: "tracks", id: nil) : .track(address: address)
         case "quick-ask", "quickask":
             return .quickAsk
         default:

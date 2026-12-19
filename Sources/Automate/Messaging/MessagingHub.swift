@@ -37,6 +37,8 @@ struct OutgoingMessage {
     /// Your text this answers, per channel (Photon guid, Telegram message id): it's sent as a reply to it, so each
     /// conversation stays in its own reply thread on the phone.
     var inReplyTo: [MessageChannel: String] = [:]
+    /// Pictures sent after the text (see PhoneImages), each as a reply to the same text.
+    var images: [URL] = []
 
     var replyTarget: ReplyTarget? {
         if let run = runId ?? approval?.runId { return .run(run) }
@@ -216,7 +218,8 @@ final class MessagingHub {
             case .photon: sendPhoton(message)
             case .webhook: sendWebhook(message)
             }
-            record(.init(channel: channel, incoming: false, text: message.text))
+            let pictures = channel == .webhook ? "" : message.images.map { "\n📷 " + $0.lastPathComponent }.joined()
+            record(.init(channel: channel, incoming: false, text: message.text + pictures))
         }
     }
 
@@ -317,6 +320,16 @@ final class MessagingHub {
             } catch {
                 self?.lastError = "Telegram: \(error.localizedDescription)"
             }
+            for image in message.images {
+                do {
+                    let data = try Data(contentsOf: image)
+                    let id = try await client.sendImage(chatId: chat, data: data, fileName: image.lastPathComponent,
+                                                        mimeType: PhoneImages.mimeType(for: image), replyTo: replyTo)
+                    if let target = message.replyTarget, let id { self?.rememberTelegramMessage(id, target: target) }
+                } catch {
+                    self?.lastError = "Telegram (\(image.lastPathComponent)): \(error.localizedDescription)"
+                }
+            }
         }
     }
 
@@ -365,8 +378,12 @@ final class MessagingHub {
             pendingIMessageTargets.append((text, target, Date()))
             pendingIMessageTargets.removeAll { Date().timeIntervalSince($0.date) > 600 }
         }
+        let images = message.images
         Task { [weak self] in
             if let err = await IMessage.send(text, to: handle) { self?.lastError = "iMessage: \(err)" }
+            for image in images {
+                if let err = await IMessage.sendFile(image, to: handle) { self?.lastError = "iMessage (\(image.lastPathComponent)): \(err)" }
+            }
         }
     }
 
@@ -436,6 +453,28 @@ final class MessagingHub {
                 if let target = message.replyTarget, let guid, !guid.isEmpty { self.rememberPhotonMessage(guid, target: target) }
             } catch {
                 self.lastError = "Photon: \(error.localizedDescription)"
+            }
+            for image in message.images {
+                do {
+                    let chat = try await self.photonChatGuid(client)
+                    let data = try Data(contentsOf: image)
+                    let guid: String?
+                    if let replyTo = message.inReplyTo[.photon] {
+                        do { guid = try await client.sendFile(data, fileName: image.lastPathComponent, chatGuid: chat, replyTo: replyTo) }
+                        catch let e as PhotonClient.APIError where !e.isUnauthorized {
+                            guid = try await client.sendFile(data, fileName: image.lastPathComponent, chatGuid: chat)
+                        }
+                    } else {
+                        guid = try await client.sendFile(data, fileName: image.lastPathComponent, chatGuid: chat)
+                    }
+                    if let guid, !guid.isEmpty {
+                        self.photonSent.append(guid)
+                        if self.photonSent.count > 100 { self.photonSent.removeFirst() }
+                        if let target = message.replyTarget { self.rememberPhotonMessage(guid, target: target) }
+                    }
+                } catch {
+                    self.lastError = "Photon (\(image.lastPathComponent)): \(error.localizedDescription)"
+                }
             }
         }
     }

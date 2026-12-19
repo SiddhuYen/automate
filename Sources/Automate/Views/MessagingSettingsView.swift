@@ -176,6 +176,9 @@ struct MessagingSettingsView: View {
                 Toggle("Thread replies when I've been away from the Mac for 5 minutes",
                        isOn: $model.settings.messaging.sendThreadsWhenAway)
                 Toggle("Let me chat with Claude by text", isOn: $model.settings.messaging.allowRemoteChat)
+                Toggle("Texts that aren't replies go to the Automate Inbox", isOn: $model.settings.messaging.captureTexts)
+                    .help("It puts events on your calendar, tasks in your tracks, sets reminders and hands work to threads, then texts back what it did. Swipe-reply to a thread's text to continue that thread. Off: texts continue the thread texts go to.")
+                    .disabled(!model.settings.messaging.allowRemoteChat)
                 Toggle("A daily summary of what loops found", isOn: $model.settings.messaging.dailyDigest)
                 if m.dailyDigest {
                     Picker("Send it at", selection: $model.settings.messaging.dailyDigestHour) {

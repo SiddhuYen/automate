@@ -3,8 +3,8 @@ import XCTest
 
 final class DispatchTests: XCTestCase {
     func testParsesOneTaskOrMany() throws {
-        let one = try Dispatch.parse(Data(#"{"project": "eitri", "title": "Fix login", "message": " do it "}"#.utf8))
-        XCTAssertEqual(one, [Dispatch.Task(project: "eitri", title: "Fix login", message: "do it")])
+        let one = try Dispatch.parse(Data(#"{"project": "garden", "title": "Fix login", "message": " do it "}"#.utf8))
+        XCTAssertEqual(one, [Dispatch.Task(project: "garden", title: "Fix login", message: "do it")])
 
         let id = UUID()
         let many = try Dispatch.parse(Data("""
@@ -22,7 +22,7 @@ final class DispatchTests: XCTestCase {
 
     func testReportIsRecognisedAndClipped() {
         let id = UUID()
-        let r = Dispatch.report(title: "Fix login", threadId: id, project: "eitri",
+        let r = Dispatch.report(title: "Fix login", threadId: id, project: "garden",
                                 text: String(repeating: "a", count: 50), stopped: false, failed: true, limit: 10)
         XCTAssertTrue(Dispatch.isReport(r))
         XCTAssertTrue(r.contains(id.uuidString))
@@ -34,12 +34,12 @@ final class DispatchTests: XCTestCase {
     func testPromptListsProjectsThreadsAndBudget() {
         let id = UUID()
         let p = Dispatch.coordinatorPrompt(outbox: URL(fileURLWithPath: "/tmp/out"),
-                                           projects: [("eitri", "/code/eitri")],
-                                           threads: [.init(id: id, title: "Fix login", project: "eitri", running: true)],
+                                           projects: [("garden", "/code/garden")],
+                                           threads: [.init(id: id, title: "Fix login", project: "garden", running: true)],
                                            budgetLeft: 7)
         XCTAssertTrue(p.contains("/tmp/out/<short-name>.json"))
-        XCTAssertTrue(p.contains("- eitri: /code/eitri"))
-        XCTAssertTrue(p.contains("\(id.uuidString) · Fix login · eitri · working"))
+        XCTAssertTrue(p.contains("- garden: /code/garden"))
+        XCTAssertTrue(p.contains("\(id.uuidString) · Fix login · garden · working"))
         XCTAssertTrue(p.contains("7 more task(s)"))
     }
 }

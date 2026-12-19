@@ -4,6 +4,8 @@ import AutomateCore
 struct TranscriptView: View {
     let items: [TranscriptItem]
     let isRunning: Bool
+    /// The answer is in; claude only stays alive for these background tasks (it wakes up when one finishes).
+    var waitingOn: [ClaudeBackgroundTask]? = nil
 
     var body: some View {
         let results = Dictionary(
@@ -14,7 +16,7 @@ struct TranscriptView: View {
             uniquingKeysWith: { first, _ in first }
         )
         let toolUseIds = Set(items.compactMap { $0.kind == .toolUse ? $0.toolUseId : nil })
-        let timed = Self.timedIds(items, isRunning: isRunning)
+        let timed = Self.timedIds(items, isRunning: isRunning && waitingOn == nil)
         let newDay = Self.newDayIds(items)
 
         ScrollViewReader { proxy in
@@ -52,7 +54,9 @@ struct TranscriptView: View {
                               showTime: timed.contains(item.id))
             }
         }
-        if isRunning {
+        if isRunning, let tasks = waitingOn {
+            BackgroundTasksNote(tasks: tasks)
+        } else if isRunning {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Working…").foregroundStyle(.secondary)
@@ -93,6 +97,33 @@ extension TranscriptView {
             day = d
         }
         return ids
+    }
+}
+
+/// Below a finished answer while claude keeps running for its background tasks.
+struct BackgroundTasksNote: View {
+    let tasks: [ClaudeBackgroundTask]
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "hourglass").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(Self.title(tasks)).foregroundStyle(.secondary)
+                ForEach(tasks) { t in
+                    Text("• " + (t.description.isEmpty ? t.type : t.description))
+                        .font(.caption).foregroundStyle(.tertiary).lineLimit(1)
+                }
+            }
+        }
+        .help("Claude has answered. It keeps running until these finish, and may reply again when they do. Stop ends them.")
+    }
+
+    static func title(_ tasks: [ClaudeBackgroundTask]) -> String {
+        switch tasks.count {
+        case 0: return "Answered. Claude is finishing up…"
+        case 1: return "Answered. A background task is still running:"
+        default: return "Answered. \(tasks.count) background tasks are still running:"
+        }
     }
 }
 
@@ -180,7 +211,12 @@ struct TranscriptRow: View {
         case .assistant:
             MarkdownText(item.text)
         case .toolUse:
-            ToolRow(item: item, result: result)
+            // A track chat's `--track-edit`: the change as a card with Undo.
+            if let result, let id = TrackChat.changeId(in: result.text), let change = model.trackChange(id) {
+                TrackChangeCard(change: change)
+            } else {
+                ToolRow(item: item, result: result)
+            }
         case .toolResult:
             ToolOutput(text: item.text, isError: item.isError)
         case .info:

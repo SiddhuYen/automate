@@ -19,7 +19,10 @@ struct RunningView: View {
                             ForEach(threads) { t in
                                 row(title: t.title,
                                     detail: (model.project(for: t)?.name ?? "Research") + (t.branch.map { " · \($0)" } ?? ""),
-                                    activity: Self.lastActivity(t.items),
+                                    activity: model.isWaitingOnBackground(t.id)
+                                        ? BackgroundTasksNote.title(model.threadBackgroundTasks[t.id] ?? [])
+                                            + ((model.threadBackgroundTasks[t.id] ?? []).first.map { " " + $0.description } ?? "")
+                                        : Self.lastActivity(t.items),
                                     open: { model.selection = .thread(t.id) },
                                     stop: { model.stopThread(t.id) })
                             }

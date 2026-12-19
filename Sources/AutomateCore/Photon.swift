@@ -76,6 +76,41 @@ public actor PhotonClient {
         return req.data
     }
 
+    /// Uploads a file and sends it as a picture/attachment (as a reply to `replyTo` if given); returns the new
+    /// message's guid. The upload is the gRPC-web call: the SDK's REST upload path answers 415 on the shared host.
+    @discardableResult
+    public func sendFile(_ data: Data, fileName: String, chatGuid: String, replyTo: String? = nil) async throws -> String? {
+        let uploaded = try await call("photon.imessage.v1.AttachmentService/UploadAttachment",
+                                      Self.uploadRequest(data, fileName: fileName), timeout: 120)
+        guard let info = Protobuf.fields(uploaded).message(1), let guid = Protobuf.fields(info).string(1), !guid.isEmpty else {
+            throw APIError(description: "Photon didn't accept the picture")
+        }
+        let sent = try await call("photon.imessage.v1.MessageService/SendAttachmentMessage",
+                                  Self.sendAttachmentRequest(attachmentGuid: guid, chatGuid: chatGuid, replyTo: replyTo))
+        return Protobuf.fields(sent).message(1).flatMap { Protobuf.fields($0).string(1) }
+    }
+
+    static func uploadRequest(_ data: Data, fileName: String) -> Data {
+        var req = Protobuf()
+        req.string(1, fileName)
+        req.bytes(2, data)
+        return req.data
+    }
+
+    static func sendAttachmentRequest(attachmentGuid: String, chatGuid: String, replyTo: String?) -> Data {
+        var req = Protobuf()
+        req.string(1, chatGuid)
+        var ref = Protobuf()
+        ref.string(2, attachmentGuid) // AttachmentRef.attachmentGuid
+        req.message(2, ref)
+        if let replyTo, !replyTo.isEmpty {
+            var target = Protobuf()
+            target.string(1, replyTo)
+            req.message(3, target)
+        }
+        return req.data
+    }
+
     /// Live events for one chat until the connection drops (then the stream finishes or throws; reconnect).
     public func events(chatGuid: String) async throws -> AsyncThrowingStream<Event, Error> {
         var body = Protobuf()
@@ -149,12 +184,12 @@ public actor PhotonClient {
         return req
     }
 
-    private func call(_ path: String, _ body: Data, retried: Bool = false) async throws -> Data {
-        let (data, response) = try await session.data(for: request(path, body, refresh: retried))
+    private func call(_ path: String, _ body: Data, timeout: TimeInterval = 30, retried: Bool = false) async throws -> Data {
+        let (data, response) = try await session.data(for: request(path, body, timeout: timeout, refresh: retried))
         do {
             return try Self.unary(data, response: response)
         } catch let e as APIError where e.isUnauthorized && !retried {
-            return try await call(path, body, retried: true) // the token lapsed early
+            return try await call(path, body, timeout: timeout, retried: true) // the token lapsed early
         }
     }
 
@@ -260,6 +295,12 @@ struct Protobuf {
         varint(UInt64(field << 3 | 2))
         varint(UInt64(bytes.count))
         data.append(bytes)
+    }
+
+    mutating func bytes(_ field: Int, _ value: Data) {
+        varint(UInt64(field << 3 | 2))
+        varint(UInt64(value.count))
+        data.append(value)
     }
 
     mutating func message(_ field: Int, _ value: Protobuf) {

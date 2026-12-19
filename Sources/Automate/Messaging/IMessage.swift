@@ -13,9 +13,8 @@ enum IMessage {
 
     /// Runs off the main thread; returns an error message, or nil on success.
     static func send(_ text: String, to handle: String) async -> String? {
-        await Task.detached {
-            // Text and handle go in as arguments, so nothing needs escaping.
-            let script = """
+        // Text and handle go in as arguments, so nothing needs escaping.
+        await run("""
             on run argv
                 set theHandle to item 1 of argv
                 set theText to item 2 of argv
@@ -24,10 +23,36 @@ enum IMessage {
                     send theText to participant theHandle of theService
                 end tell
             end run
-            """
+            """, handle, text)
+    }
+
+    /// Sends a file (a picture). Messages often can't read files outside your Pictures folder, so it's copied to
+    /// ~/Pictures/Automate first.
+    static func sendFile(_ file: URL, to handle: String) async -> String? {
+        let fm = FileManager.default
+        let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Pictures/Automate", isDirectory: true)
+        let copy = dir.appendingPathComponent(UUID().uuidString.prefix(8) + "-" + file.lastPathComponent)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try fm.copyItem(at: file, to: copy)
+        } catch { return error.localizedDescription }
+        return await run("""
+            on run argv
+                set theHandle to item 1 of argv
+                set theFile to POSIX file (item 2 of argv)
+                tell application "Messages"
+                    set theService to 1st account whose service type = iMessage
+                    send theFile to participant theHandle of theService
+                end tell
+            end run
+            """, handle, copy.path)
+    }
+
+    private static func run(_ script: String, _ args: String...) async -> String? {
+        await Task.detached {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", script, handle, text]
+            p.arguments = ["-e", script] + args
             let err = Pipe()
             p.standardError = err
             p.standardOutput = FileHandle.nullDevice

@@ -71,7 +71,7 @@ public enum LoopWriter {
         - Keep it concrete and short. Pick a sensible schedule if the user didn't give one.
         """
 
-    /// Added to every thread: Claude may set up loops (recurring jobs, reminders) when you ask for them.
+    /// Added to every thread: Claude may set up loops (recurring jobs, one-off jobs) when you ask for them.
     public static func threadPrompt(newLoopsDir loopsDir: URL, projectPath: String? = nil) -> String {
         let projectNote = projectPath.map { path in
             """
@@ -90,12 +90,13 @@ public enum LoopWriter {
         } ?? ""
         return """
         You're running inside Automate, a Mac app that also runs "loops": Claude jobs on a schedule or when the Mac
-        wakes. When the user asks for something recurring or later ("every morning…", "remind me at 5pm…", "keep an
-        eye on…"), you can set it up by writing a loop file to \(loopsDir.path)/<short-kebab-name>.md.
+        wakes. When the user asks for something recurring or for a job done later ("every morning…", "check the
+        price at 5pm…", "keep an eye on…"), you can set it up by writing a loop file to \(loopsDir.path)/<short-kebab-name>.md.
         Automate imports it as soon as your reply ends; results reach the user as notifications (and texts, if
         they've set that up). You can't see or change the user's other loops\(projectPath == nil ? "" : " (outside this project)").
-        Use `schedule: once YYYY-MM-DD HH:MM` for one-offs like reminders (instructions such as "Reply with: Reminder: …",
-        autonomy: auto, notify: always, model: haiku). Set `enabled: true` only when the user asked you to set it up;
+        A plain nudge to the user later ("remind me…", "let's do this after break / in three hours") is a reminder,
+        never a loop (see Reminders below). Use `schedule: once YYYY-MM-DD HH:MM` only for a one-off job where Claude has
+        to do work at that time. Set `enabled: true` only when the user asked you to set it up;
         otherwise write it with `enabled: false` and say they can switch it on in Automate. Never use
         `permission: bypassPermissions`, `chrome: true` or `check:` here (Automate switches such loops off until the user
         reviews them); tell the user to add those themselves if the job truly needs them.\(projectNote)

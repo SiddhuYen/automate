@@ -78,6 +78,8 @@ echo "✓ Built $APP"
 
 if [[ "${1:-}" == "--install" ]]; then
   pkill -x "$APP_NAME" 2>/dev/null || true
+  # Wait for it to exit; opening while it's still quitting fails with LaunchServices error -600.
+  for _ in {1..50}; do pgrep -x "$APP_NAME" >/dev/null || break; sleep 0.1; done
   rm -rf "/Applications/$APP_NAME.app"
   cp -R "$APP" /Applications/
   echo "✓ Installed to /Applications/$APP_NAME.app"

@@ -6,7 +6,7 @@ public enum LoopScheduler {
     public static func dueLoops(_ loops: [LoopDefinition], state: Store.LoopState, now: Date,
                                 calendar: Calendar = .current) -> [LoopDefinition] {
         loops.filter { loop in
-            guard loop.enabled, let schedule = loop.schedule else { return false }
+            guard loop.enabled, state.trackPaused?[loop.id] == nil, let schedule = loop.schedule else { return false }
             let since = state.lastRun[loop.id] ?? state.firstSeen[loop.id] ?? now
             return schedule.isDue(now: now, lastRun: since, catchUp: loop.catchUp, calendar: calendar)
         }
@@ -17,7 +17,7 @@ public enum LoopScheduler {
     public static func loops(for trigger: LoopTrigger, in loops: [LoopDefinition], state: Store.LoopState,
                              now: Date, minGap: TimeInterval = 15 * 60) -> [LoopDefinition] {
         loops.filter { loop in
-            guard loop.enabled, loop.triggers.contains(trigger) else { return false }
+            guard loop.enabled, state.trackPaused?[loop.id] == nil, loop.triggers.contains(trigger) else { return false }
             if let last = state.lastRun[loop.id], now.timeIntervalSince(last) < minGap { return false }
             return true
         }
@@ -27,7 +27,7 @@ public enum LoopScheduler {
     public static func loops(after finished: LoopDefinition, in loops: [LoopDefinition], state: Store.LoopState,
                              now: Date, minGap: TimeInterval = 10 * 60) -> [LoopDefinition] {
         loops.filter { loop in
-            guard loop.enabled, loop.id != finished.id else { return false }
+            guard loop.enabled, state.trackPaused?[loop.id] == nil, loop.id != finished.id else { return false }
             let names = loop.after.map { $0.lowercased() }
             guard names.contains(finished.id.lowercased()) || names.contains(finished.fileStem.lowercased())
                     || names.contains(finished.name.lowercased()) else { return false }
@@ -45,7 +45,7 @@ public enum LoopScheduler {
     }
 
     public static func nextRun(for loop: LoopDefinition, state: Store.LoopState, now: Date) -> Date? {
-        guard loop.enabled, let schedule = loop.schedule else { return nil }
+        guard loop.enabled, state.trackPaused?[loop.id] == nil, let schedule = loop.schedule else { return nil }
         let since = state.lastRun[loop.id] ?? state.firstSeen[loop.id]
         return schedule.nextOccurrence(after: now, lastRun: since)
     }

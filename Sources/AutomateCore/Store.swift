@@ -7,12 +7,15 @@ import Foundation
 ///   threads/<id>.json    chat threads (ADE + research)
 ///   loops/<name>.md      loop definitions — edit these in any editor
 ///   loops-new/           loops a thread wrote for you, waiting to be imported
+///   reminders-new/       reminders a thread set, waiting to be imported
+///   reminders.json       reminders waiting to be texted to you (and ones sent in the last week)
 ///   loop-data/<name>/    each loop's private notes, kept between runs
 ///   runs/<id>.json       loop run history and transcripts
 ///   loop-state.json      when each loop last ran
 ///   scratch/             working folder for research threads
 ///   attachments/         files you attached to messages
 ///   dispatch/<id>/       tasks a coordinator thread is handing out, waiting to be started
+///   track-changes/       what track chats changed in tracks.json (with snapshots, for Undo)
 ///   trash/               deleted threads, kept 30 days
 ///
 /// Loops can also live inside a project, so they travel with it:
@@ -31,8 +34,35 @@ public final class Store: @unchecked Sendable {
     public var memoryDir: URL { root.appendingPathComponent("memory", isDirectory: true) }
     /// Where threads put loops they write for you; Automate imports them into `loops/` after a safety check.
     public var incomingLoopsDir: URL { root.appendingPathComponent("loops-new", isDirectory: true) }
+    /// Where threads put reminders they set; Automate imports them into `reminders.json`.
+    public var incomingRemindersDir: URL { root.appendingPathComponent("reminders-new", isDirectory: true) }
+    public var remindersFile: URL { root.appendingPathComponent("reminders.json") }
+    /// Goal tracks (classes, projects, their milestones and tasks): written by threads and loops, shown on the
+    /// Tracks page. See `Tracks`.
+    public var tracksDir: URL { root.appendingPathComponent("tracks", isDirectory: true) }
+    public var tracksFile: URL { tracksDir.appendingPathComponent("tracks.json") }
+    /// Proposed tracks (from track-architect threads) waiting to be accepted on the Tracks page.
+    public var tracksStagingDir: URL { tracksDir.appendingPathComponent("staging", isDirectory: true) }
+    /// Each node's notes log (see `NodeNotes`).
+    public var tracksNotesDir: URL { tracksDir.appendingPathComponent("notes", isDirectory: true) }
+    /// The email board: email threads filed under track nodes (see `MailBoard`), and its helper script.
+    public var mailDir: URL { root.appendingPathComponent("mail", isDirectory: true) }
+    public var mailFile: URL { mailDir.appendingPathComponent("mail.json") }
+    /// What you sent the Automate Inbox and what it did (see `Capture`).
+    public var capturesFile: URL { root.appendingPathComponent("captures.json") }
+    /// Evidence readings and the Looks-done / Looks-new queues (see `Evidence`).
+    public var evidenceFile: URL { root.appendingPathComponent("evidence.json") }
+    /// The calendar as last read (see `Scheduler`), and the scheduler's own state.
+    public var calendarFile: URL { root.appendingPathComponent("calendar.json") }
+    public var scheduleFile: URL { root.appendingPathComponent("schedule.json") }
+    /// Today's crossed-off task-less blocks and skips (see `DayLog`).
+    public var todayFile: URL { root.appendingPathComponent("today.json") }
+    /// Changes track chats made with `--track-edit` (each with its before/after snapshot, for Undo).
+    public var trackChangesDir: URL { root.appendingPathComponent("track-changes", isDirectory: true) }
     /// Files you attach to a message (copied here so every thread can read them).
     public var attachmentsDir: URL { root.appendingPathComponent("attachments", isDirectory: true) }
+    /// Screenshots threads take to send to your phone (see PhoneImages).
+    public var screenshotsDir: URL { root.appendingPathComponent("screenshots", isDirectory: true) }
     /// Where a coordinator thread writes the tasks it hands out (one folder per thread).
     public func dispatchDir(for threadId: UUID) -> URL {
         root.appendingPathComponent("dispatch", isDirectory: true).appendingPathComponent(threadId.uuidString, isDirectory: true)
@@ -62,7 +92,7 @@ public final class Store: @unchecked Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        for dir in [self.root, threadsDir, loopsDir, loopDataRoot, runsDir, scratchDir, memoryDir, attachmentsDir, incomingLoopsDir] {
+        for dir in [self.root, threadsDir, loopsDir, loopDataRoot, runsDir, scratchDir, memoryDir, attachmentsDir, screenshotsDir, incomingLoopsDir, incomingRemindersDir, tracksDir, tracksStagingDir] {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
     }
@@ -121,6 +151,10 @@ public final class Store: @unchecked Sendable {
         return files.filter { $0.pathExtension == "json" }
             .compactMap { read(ChatThread.self, from: $0) }
             .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    public func loadThread(id: UUID) -> ChatThread? {
+        read(ChatThread.self, from: threadsDir.appendingPathComponent("\(id.uuidString).json"))
     }
 
     public func save(_ thread: ChatThread) {
@@ -286,9 +320,25 @@ public final class Store: @unchecked Sendable {
         public var acceptedRisk: [String: String]?
         /// 2 once project loops' OKs include their acting settings (nil = older file, carried over on load).
         public var riskFormat: Int?
+        /// Loops paused because the node they serve is done, dropped, not needed or parked (id → why). They
+        /// start again on their own when the node reopens.
+        public var trackPaused: [String: String]?
         public init() {}
     }
 
     public func loadState() -> LoopState { read(LoopState.self, from: stateFile) ?? LoopState() }
     public func saveState(_ s: LoopState) { write(s, to: stateFile) }
+
+    public func loadReminders() -> [Reminder] { read([Reminder].self, from: remindersFile) ?? [] }
+    public func saveReminders(_ r: [Reminder]) { write(r, to: remindersFile) }
+    public func loadCaptures() -> [Capture] { read([Capture].self, from: capturesFile) ?? [] }
+    public func loadEvidence() -> EvidenceState { read(EvidenceState.self, from: evidenceFile) ?? EvidenceState() }
+    public func saveEvidence(_ e: EvidenceState) { write(e, to: evidenceFile) }
+    public func loadCalendar() -> CalendarSnapshot? { read(CalendarSnapshot.self, from: calendarFile) }
+    public func saveCalendar(_ c: CalendarSnapshot) { write(c, to: calendarFile) }
+    public func loadSchedule() -> ScheduleState { read(ScheduleState.self, from: scheduleFile) ?? ScheduleState() }
+    public func saveSchedule(_ s: ScheduleState) { write(s, to: scheduleFile) }
+    public func loadDayLog() -> DayLog? { read(DayLog.self, from: todayFile) }
+    public func saveDayLog(_ d: DayLog) { write(d, to: todayFile) }
+    public func saveCaptures(_ c: [Capture]) { write(c, to: capturesFile) }
 }

@@ -5,6 +5,8 @@ import AutomateCore
 extension AppModel {
     /// Returns the reply to send right away, or nil when the answer comes later (Claude's reply to a chat).
     func handleRemote(_ text: String, from channel: MessageChannel) -> String? {
+        // Replies to the morning text / evening check-in ("done 2", "y 4", "snooze 3 thu", "add career: …", "plan", "?").
+        if let reply = handleTrackCommand(text) { return reply }
         switch RemoteCommand.parse(text, expectingApproval: messaging.isAwaitingApproval(on: channel)) {
         case .help:
             return RemoteCommand.helpText
@@ -138,6 +140,16 @@ extension AppModel {
 
     func handleChat(_ message: String, from channel: MessageChannel) -> String? {
         guard settings.messaging.allowRemoteChat else { return remoteChatOffText }
+        // "cal …": a new Calendar thread, as if typed in the Calendar tab (swipe-replies to its answer continue it).
+        if let rest = CalendarChat.phoneMessage(message) {
+            guard let id = startCalendarThread(rest, replyVia: channel) else { return "⚠️ The claude command wasn't found on the Mac." }
+            let title = threads.first { $0.id == id }?.title ?? rest
+            return "🗓 New calendar thread: \(title). Swipe-reply to its answer to continue it."
+        }
+        // Not a reply to one of Automate's texts: the Automate Inbox takes it (calendar, tracks, reminders, work).
+        if settings.messaging.captureTexts {
+            return capture(checkinContext(message), source: channel.rawValue, replyVia: channel)
+        }
         let id: UUID
         if let current = remoteThreadId, threads.contains(where: { $0.id == current && !$0.archived }) {
             id = current

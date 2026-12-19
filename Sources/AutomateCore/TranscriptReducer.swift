@@ -42,8 +42,12 @@ public enum TranscriptReducer {
         case let .usage(windows):
             outcome.usage = windows
 
-        case .skills:
+        case .skills, .backgroundTasks, .messageReceived:
             break
+
+        case let .modelSwitched(_, to, note):
+            outcome.streamingIndex = nil
+            items.append(TranscriptItem(kind: .info, text: note.isEmpty ? "Switched to \(ClaudeModels.label(for: to))" : note))
 
         case let .toolUse(id, name, summary, detail):
             outcome.streamingIndex = nil

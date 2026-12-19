@@ -54,6 +54,12 @@ public struct LoopDefinition: Identifiable, Sendable {
     /// For loops kept inside a project (`<project>/.automate/loops/`): that project. Set by `Store.loadLoops`.
     public var projectId: UUID?
     public var projectRoot: URL?
+    /// The track node this loop serves (frontmatter `track: <track>/<id>/…`): its runs get that node's context
+    /// and write findings to its notes.
+    public var track: String?
+    /// The email router (frontmatter `router: true`): its runs end with a <router-events> block Automate applies to
+    /// the tracks (see `Router`).
+    public var router = false
 
     /// The file name without `.md` (the same as `id` for loops in Automate's own folder).
     public var fileStem: String { fileURL.deletingPathExtension().lastPathComponent }
@@ -88,7 +94,7 @@ public struct LoopDefinition: Identifiable, Sendable {
             warnings.append("Unknown autonomy \"\(autonomyText)\"; using ask")
         }
 
-        return LoopDefinition(
+        var loop = LoopDefinition(
             id: id,
             fileURL: fileURL,
             name: meta["name"]?.string ?? id,
@@ -114,6 +120,9 @@ public struct LoopDefinition: Identifiable, Sendable {
             instructions: body,
             warnings: warnings
         )
+        loop.track = meta["track"]?.string.flatMap { NodeAddress($0)?.description }
+        loop.router = meta["router"]?.bool ?? false
+        return loop
     }
 
     /// This loop's file read again with new text, keeping where it lives (id and project).

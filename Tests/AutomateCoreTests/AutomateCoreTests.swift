@@ -264,6 +264,26 @@ final class StreamingTests: XCTestCase {
         XCTAssertEqual(w[1].label, "7-day")
     }
 
+    func testUsageMergeAndLabels() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let week = UsageWindow(name: "seven_day", utilization: 0.3, resetsAt: now + 3600, status: "allowed")
+        let cowork = UsageWindow(name: "seven_day_cowork", utilization: 0.1, resetsAt: now + 3600, status: "allowed")
+        let stale = UsageWindow(name: "five_hour", utilization: 0.9, resetsAt: now - 1, status: "allowed")
+        // A later event with only seven_day keeps the cowork reading, updates seven_day, drops the reset one.
+        let merged = UsageWindow.merge([week, cowork, stale],
+                                       with: [UsageWindow(name: "seven_day", utilization: 0.4, resetsAt: now + 3600, status: "allowed")],
+                                       now: now)
+        XCTAssertEqual(merged.map(\.name), ["seven_day", "seven_day_cowork"])
+        XCTAssertEqual(merged[0].utilization, 0.4)
+        XCTAssertEqual(merged[0].updatedAt, now)
+        XCTAssertNil(merged[1].updatedAt)
+
+        XCTAssertEqual(cowork.label, "7-day cowork")
+        XCTAssertEqual(UsageWindow(name: "seven_day_overage_included", utilization: 0, resetsAt: nil, status: "").label,
+                       "7-day overage included")
+        XCTAssertEqual(UsageWindow(name: "something_new", utilization: 0, resetsAt: nil, status: "").label, "something new")
+    }
+
     func testRequestFlags() {
         var req = ClaudeRequest(prompt: "x", cwd: URL(fileURLWithPath: "/tmp"))
         XCTAssertFalse(req.arguments().contains("--include-partial-messages"))
@@ -1153,6 +1173,11 @@ final class PhotonLiveTests: XCTestCase {
         }
         if env["PHOTON_SEND"] == "1" {
             let guid = try await client.sendText("👋 Automate now texts you through Photon.", chatGuid: chat)
+            XCTAssertNotNil(guid)
+        }
+        if let image = env["PHOTON_SEND_IMAGE"] {
+            let guid = try await client.sendFile(Data(contentsOf: URL(fileURLWithPath: image)),
+                                                 fileName: (image as NSString).lastPathComponent, chatGuid: chat)
             XCTAssertNotNil(guid)
         }
     }

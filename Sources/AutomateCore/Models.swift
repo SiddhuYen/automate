@@ -80,6 +80,8 @@ public struct ChatThread: Codable, Identifiable, Hashable, Sendable {
     /// Overrides the folder Claude runs in (used when continuing a loop run, whose session lives there).
     public var workingDirectory: String?
     public var sessionId: String?
+    /// The CLI `sessionId` belongs to (nil = saved before this existed; `SessionEngine.owner` finds it).
+    public var sessionEngine: SessionEngine?
     public var model: String
     public var effort: String
     public var permissionMode: PermissionMode
@@ -106,6 +108,11 @@ public struct ChatThread: Codable, Identifiable, Hashable, Sendable {
     public var isCoordinator: Bool?
     /// The coordinator thread that started this one; its dispatched turns report back there.
     public var reportsTo: UUID?
+    /// The track node this thread works on ("<track>/<id>/<id>…", see `NodeAddress`); nil = not filed under a track.
+    public var trackNode: String?
+    /// Started from the Calendar tab (one thread per request): it gets the calendar instructions and the shared
+    /// calendar-chat memory, and leaves a handoff there after each turn.
+    public var calendarChat: Bool?
 
     /// In use from your phone: texted within the last day.
     public var isOnPhone: Bool { lastFromPhone.map { Date().timeIntervalSince($0) < 86_400 } ?? false }

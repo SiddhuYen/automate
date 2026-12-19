@@ -83,12 +83,15 @@ struct CommandPalette: View {
         let q = query.trimmingCharacters(in: .whitespaces)
         let all = entries
         guard !q.isEmpty else { return all }
+        // Anything typed can go to the Automate Inbox (last, so jumping still wins on Return when something matches).
+        let capture = Entry(id: "capture", title: "Send to Automate Inbox: \"\(q)\"", subtitle: "Calendar, tracks, reminders or a thread for it",
+                            icon: "tray.and.arrow.down") { model.capture(q) }
         return all.compactMap { e -> (Entry, Int)? in
             guard let score = Self.score(q, e.title) ?? Self.score(q, e.subtitle).map({ $0 - 50 }) else { return nil }
             return (e, score)
         }
         .sorted { $0.1 > $1.1 }
-        .map(\.0)
+        .map(\.0) + [capture]
     }
 
     /// Higher is better; nil means no match. Prefix > word start > substring > letters in order.
@@ -116,14 +119,36 @@ struct CommandPalette: View {
                 model.newThread(projectId: p.id)
             })
         }
+        out.append(Entry(id: "calendar", title: "Calendar", subtitle: "Today, the plan and what to do now", icon: "calendar") { model.selection = .calendar })
+        out.append(Entry(id: "threads", title: "Threads", subtitle: "Threads by track", icon: "list.bullet.indent") { model.selection = .trackThreads })
         out.append(Entry(id: "inbox", title: "Inbox", subtitle: model.inbox.isEmpty ? "" : "\(model.inbox.count) waiting", icon: "tray") {
             model.selection = .inbox
         })
         out.append(Entry(id: "activity", title: "Activity", subtitle: "Loop run history", icon: "clock.arrow.circlepath") {
             model.selection = .activity
         })
-        out.append(Entry(id: "unread", title: "Unread", subtitle: model.unreadThreads.isEmpty ? "Threads with new replies" : "\(model.unreadThreads.count) unread", icon: "circle.badge") {
+        out.append(Entry(id: "unread", title: "Unread", subtitle: model.unreadThreads.isEmpty ? "Threads with new replies" : "\(model.unreadThreads.count) unread", icon: "circlebadge") {
             model.selection = .unread
+        })
+        out.append(Entry(id: "new-track", title: "New Track…", subtitle: "Claude builds a goal tree with you", icon: "flag.badge.ellipsis") {
+            model.openTrackId = nil
+            model.selection = .tracks
+            model.architectDraft = ArchitectDraft()
+        })
+        if model.tracksFileExists {
+            out.append(Entry(id: "tracks", title: "Tracks", subtitle: model.tracksDueCount == 0 ? "Your goals, milestones and tasks" : "\(model.tracksDueCount) due today or overdue", icon: "flag.checkered") {
+                model.openTrackId = nil
+                model.selection = .tracks
+            })
+            for t in model.tracks {
+                out.append(Entry(id: "track-\(t.id)", title: "Track: \(t.name)", subtitle: t.vision, icon: "flag") {
+                    model.openTrackId = t.id
+                    model.selection = .tracks
+                })
+            }
+        }
+        out.append(Entry(id: "reminders", title: "Reminders", subtitle: model.upcomingReminders.isEmpty ? "Nudges threads set for you" : "\(model.upcomingReminders.count) coming up", icon: "bell") {
+            model.selection = .reminders
         })
         out.append(Entry(id: "messages", title: "Messages", subtitle: "Texts to and from your phone", icon: "message") {
             model.selection = .messages

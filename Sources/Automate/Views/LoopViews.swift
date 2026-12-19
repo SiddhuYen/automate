@@ -12,6 +12,11 @@ struct InboxView: View {
             if model.inbox.isEmpty && unread.isEmpty {
                 ScrollView {
                     VStack(spacing: 24) {
+                        CaptureBox()
+                        CapturedList()
+                        EvidenceQueueSection(showDone: false, showNew: true)
+                        ProposedTracksSection()
+                        UnfiledThreads()
                         VStack(spacing: 6) {
                             Image(systemName: "tray").font(.system(size: 34)).foregroundStyle(.secondary)
                             Text("Nothing needs you").font(.title3.weight(.semibold))
@@ -29,6 +34,11 @@ struct InboxView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
+                        CaptureBox()
+                        CapturedList()
+                        EvidenceQueueSection(showDone: false, showNew: true)
+                        ProposedTracksSection()
+                        UnfiledThreads()
                         InboxSectionHeader(title: "Threads", systemImage: "bubble.left", count: unread.count) {
                             if !unread.isEmpty {
                                 Button("Mark All as Read") { model.unreadThreadIds.removeAll() }
@@ -86,7 +96,7 @@ struct UnreadView: View {
         let unread = model.unreadThreads
         Group {
             if unread.isEmpty {
-                ContentUnavailableView("No unread threads", systemImage: "circle.badge",
+                ContentUnavailableView("No unread threads", systemImage: "circlebadge",
                                        description: Text("When Claude answers in a thread you're not looking at, it shows up here. Right-click a thread to mark it unread."))
             } else {
                 ScrollView {
@@ -450,6 +460,7 @@ struct RunDetailView: View {
                 }
                 Divider()
                 TranscriptView(items: run.items, isRunning: run.status == .running)
+                    .environment(\.markdownBaseFolder, run.workingDirectory.map { URL(fileURLWithPath: $0) })
             }
         } else {
             ContentUnavailableView("Run not found", systemImage: "questionmark.circle")
@@ -577,13 +588,26 @@ struct LoopDetailView: View {
                     Text(loop.triggerSummary)
                     Text("·")
                     Text("\(loop.autonomy.rawValue) mode")
-                    if let next = LoopScheduler.nextRun(for: loop, state: model.loopState, now: Date()) {
+                    if model.loopState.trackPaused?[loop.id] == nil,
+                       let next = LoopScheduler.nextRun(for: loop, state: model.loopState, now: Date()) {
                         Text("·")
                         Text("next \(next.formatted(date: .abbreviated, time: .shortened))")
                     }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                if loop.track != nil || model.loopState.trackPaused?[loop.id] != nil {
+                    HStack(spacing: 8) {
+                        if let t = loop.track {
+                            if model.tracks.node(at: NodeAddress(t) ?? NodeAddress(track: "")) != nil { NodeChip(address: t) }
+                            else { Label("track: \(t) (no such node)", systemImage: "flag.slash").font(.caption).foregroundStyle(.orange) }
+                        }
+                        if let why = model.loopState.trackPaused?[loop.id] {
+                            Label("Paused: \(why)", systemImage: "pause.circle").font(.caption).foregroundStyle(.orange)
+                                .help("It starts again on its own when the node reopens. Run Now still works.")
+                        }
+                    }
+                }
                 RunHistoryDots(runs: model.runs(for: loop.id).filter { $0.parentRunId == nil })
             }
             Spacer()
@@ -684,7 +708,9 @@ struct LoopQuickSettings: View {
             }
             menu("Autonomy", value: loop.autonomy.rawValue, options: ["auto", "split", "ask"], key: "autonomy",
                  help: "auto: does everything · split: does the safe parts, asks for the rest · ask: researches, then proposes")
-            menu("Model", value: loop.model ?? "default", options: ComposerView.models, key: "model", help: "Claude model")
+            menu("Model", value: loop.model ?? "default", options: ComposerView.models, key: "model",
+                 help: "Claude model. A family name always uses its newest version; a numbered one stays on that version",
+                 label: { $0 == "default" ? $0 : ClaudeModels.label(for: $0) })
             menu("Notify", value: loop.notify.rawValue, options: ["always", "changes", "never"], key: "notify",
                  help: "Mac notifications: always · only when something changed or needs you · never")
             menu("Text", value: loop.message?.rawValue ?? "same", options: ["same", "always", "changes", "never"], key: "message",
@@ -696,17 +722,18 @@ struct LoopQuickSettings: View {
         .onChange(of: loop.scheduleText) { _, new in if !scheduleFocused { scheduleDraft = new ?? "" } }
     }
 
-    private func menu(_ title: String, value: String, options: [String], key: String, help: String) -> some View {
+    private func menu(_ title: String, value: String, options: [String], key: String, help: String,
+                      label: @escaping (String) -> String = { $0 }) -> some View {
         Menu {
             ForEach(options, id: \.self) { opt in
                 Button {
                     apply { opt == "same" ? LoopFileEditor.removing($0, key: key) : LoopFileEditor.updated($0, key: key, value: opt) }
                 } label: {
-                    if opt == value { Label(opt, systemImage: "checkmark") } else { Text(opt) }
+                    if opt == value { Label(label(opt), systemImage: "checkmark") } else { Text(label(opt)) }
                 }
             }
         } label: {
-            Text("\(title): \(value)")
+            Text("\(title): \(label(value))")
         }
         .menuStyle(.borderlessButton)
         .fixedSize()

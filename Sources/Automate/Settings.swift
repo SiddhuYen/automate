@@ -27,6 +27,48 @@ struct AppSettings: Codable, Equatable {
     var returnSends = false
     /// Added to every thread and loop ("I'm a student; keep answers short").
     var customInstructions = ""
+    /// What Claude's prompts call you ("Sam"); empty = "the user". Never sent anywhere but those prompts.
+    var userName = ""
+    /// Threads and loops keep tracks.json current on their own (check off finished tasks, add new due dates).
+    var tracksAutoUpdate = true
+    /// A text each morning with what's overdue, due today, and what Claude could start (no Claude run).
+    var tracksMorningText = true
+    /// When it goes out, in minutes after midnight (9:45 = 585).
+    var tracksMorningMinute = 585
+    /// Calendar blocks Automate comes up with (prep time, scheduled tasks): suggested for you to approve, or written
+    /// straight to the calendar. Events you state yourself ("class tmrw at 3") are always created.
+    var calendarMode: Captures.CalendarMode = .suggest
+    /// Deterministic evidence (Canvas submitted, confirmation email, PR merged, file count, metric) checks a task off
+    /// as verified on its own; evidence Claude only infers waits in a Looks-done queue. (Used from tracks phase 2.)
+    var evidenceAutoVerify = true
+    /// Effort estimates only on `me` tasks expected to take over 30 minutes. (Used from tracks phase 4.)
+    var effortEstimates = true
+    /// The scheduler plans between these times (minutes after midnight; an end ≤ start is after midnight).
+    var scheduleDayStart = 600
+    var scheduleDayEnd = 30
+    /// Fri/Sat nights (weekdays 1 = Sunday … 7 = Saturday) plan in a later window.
+    var weekendDays: Set<Int> = [6, 7]
+    var scheduleWeekendStart = 11 * 60
+    var scheduleWeekendEnd = 90
+    /// Offer "Free this slot on my calendar" when a task finishes before its Automate-made block (it never changes
+    /// the calendar on its own).
+    var offerFreeSlot = true
+    /// Plan the day bottom-up: every goal and track says what it wants today, a planner fits that into the calendar
+    /// (Calendar page). Once a day at `replanMinute`, and on Re-plan.
+    var bidPlanning = true
+    var replanMinute = 6 * 60 + 30
+    /// The weekly review text, Sundays at this minute.
+    var weeklyReview = true
+    var weeklyReviewMinute = 21 * 60 + 30
+    /// "What did you finish today?" text, on these weekdays (1 = Sunday … 7 = Saturday) at this minute.
+    var eveningCheckin = true
+    var eveningMinute = 22 * 60 + 30
+    var eveningDays: Set<Int> = [1, 2, 3, 4, 5]
+    /// Days to wait for a reply to a sent email before a follow-up task appears.
+    var followUpDays = 7
+    /// A second Claude account (its own config folder) that runs take over when the main one runs out of usage.
+    var secondAccountOn = false
+    var secondAccountFolder = ClaudeAccounts.defaultFolder
     var messaging = MessagingSettings()
 
     init() {}
@@ -50,7 +92,30 @@ struct AppSettings: Codable, Equatable {
         usageGuardPercent = try c.decodeIfPresent(Int.self, forKey: .usageGuardPercent) ?? d.usageGuardPercent
         prompts = (try? c.decodeIfPresent([SavedPrompt].self, forKey: .prompts)) ?? d.prompts
         customInstructions = try c.decodeIfPresent(String.self, forKey: .customInstructions) ?? d.customInstructions
+        userName = try c.decodeIfPresent(String.self, forKey: .userName) ?? d.userName
         returnSends = try c.decodeIfPresent(Bool.self, forKey: .returnSends) ?? d.returnSends
+        tracksAutoUpdate = try c.decodeIfPresent(Bool.self, forKey: .tracksAutoUpdate) ?? d.tracksAutoUpdate
+        tracksMorningText = try c.decodeIfPresent(Bool.self, forKey: .tracksMorningText) ?? d.tracksMorningText
+        tracksMorningMinute = try c.decodeIfPresent(Int.self, forKey: .tracksMorningMinute) ?? d.tracksMorningMinute
+        calendarMode = (try? c.decodeIfPresent(Captures.CalendarMode.self, forKey: .calendarMode)) ?? d.calendarMode
+        evidenceAutoVerify = try c.decodeIfPresent(Bool.self, forKey: .evidenceAutoVerify) ?? d.evidenceAutoVerify
+        effortEstimates = try c.decodeIfPresent(Bool.self, forKey: .effortEstimates) ?? d.effortEstimates
+        scheduleDayStart = try c.decodeIfPresent(Int.self, forKey: .scheduleDayStart) ?? d.scheduleDayStart
+        scheduleDayEnd = try c.decodeIfPresent(Int.self, forKey: .scheduleDayEnd) ?? d.scheduleDayEnd
+        weekendDays = try c.decodeIfPresent(Set<Int>.self, forKey: .weekendDays) ?? d.weekendDays
+        scheduleWeekendStart = try c.decodeIfPresent(Int.self, forKey: .scheduleWeekendStart) ?? d.scheduleWeekendStart
+        scheduleWeekendEnd = try c.decodeIfPresent(Int.self, forKey: .scheduleWeekendEnd) ?? d.scheduleWeekendEnd
+        weeklyReview = try c.decodeIfPresent(Bool.self, forKey: .weeklyReview) ?? d.weeklyReview
+        offerFreeSlot = try c.decodeIfPresent(Bool.self, forKey: .offerFreeSlot) ?? d.offerFreeSlot
+        bidPlanning = try c.decodeIfPresent(Bool.self, forKey: .bidPlanning) ?? d.bidPlanning
+        replanMinute = try c.decodeIfPresent(Int.self, forKey: .replanMinute) ?? d.replanMinute
+        weeklyReviewMinute = try c.decodeIfPresent(Int.self, forKey: .weeklyReviewMinute) ?? d.weeklyReviewMinute
+        eveningCheckin = try c.decodeIfPresent(Bool.self, forKey: .eveningCheckin) ?? d.eveningCheckin
+        eveningMinute = try c.decodeIfPresent(Int.self, forKey: .eveningMinute) ?? d.eveningMinute
+        eveningDays = try c.decodeIfPresent(Set<Int>.self, forKey: .eveningDays) ?? d.eveningDays
+        followUpDays = try c.decodeIfPresent(Int.self, forKey: .followUpDays) ?? d.followUpDays
+        secondAccountOn = try c.decodeIfPresent(Bool.self, forKey: .secondAccountOn) ?? d.secondAccountOn
+        secondAccountFolder = try c.decodeIfPresent(String.self, forKey: .secondAccountFolder) ?? d.secondAccountFolder
         messaging = (try? c.decodeIfPresent(MessagingSettings.self, forKey: .messaging)) ?? d.messaging
     }
 }
@@ -105,6 +170,9 @@ struct MessagingSettings: Codable, Equatable {
     /// When a thread you started in the app finishes while the Mac is idle or locked.
     var sendThreadsWhenAway = false
     var allowRemoteChat = true
+    /// Texts that aren't a reply to one of Automate's texts go to the Automate Inbox, which acts on them (calendar,
+    /// tracks, reminders, work). Off: they continue the thread texts go to.
+    var captureTexts = true
     /// One text each evening with what loops found that day.
     var dailyDigest = false
     var dailyDigestHour = 21
@@ -143,6 +211,7 @@ struct MessagingSettings: Codable, Equatable {
         sendLoopResults = try c.decodeIfPresent(Bool.self, forKey: .sendLoopResults) ?? d.sendLoopResults
         sendThreadsWhenAway = try c.decodeIfPresent(Bool.self, forKey: .sendThreadsWhenAway) ?? d.sendThreadsWhenAway
         allowRemoteChat = try c.decodeIfPresent(Bool.self, forKey: .allowRemoteChat) ?? d.allowRemoteChat
+        captureTexts = try c.decodeIfPresent(Bool.self, forKey: .captureTexts) ?? d.captureTexts
         quietHours = try c.decodeIfPresent(Bool.self, forKey: .quietHours) ?? d.quietHours
         webhookEnabled = try c.decodeIfPresent(Bool.self, forKey: .webhookEnabled) ?? d.webhookEnabled
         dailyDigest = try c.decodeIfPresent(Bool.self, forKey: .dailyDigest) ?? d.dailyDigest

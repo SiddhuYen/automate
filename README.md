@@ -169,7 +169,7 @@ fetches pages, and saves any files to Automate's research folder.
   **Services → Ask Automate about Files**.
 - The sidebar shows how much of your Claude usage limits you've used (from Claude's own replies), and a **Running**
   page lists everything Claude is working on right now, each with Stop (the menu bar has *Stop All Loops*).
-- **About you:** Settings → General has a box for standing instructions ("I'm a CS student; keep answers short") that every thread and loop gets.
+- **About you:** Settings → General has a box for standing instructions ("I'm a CS student; keep answers short") that every thread and loop gets, and a "Your name" field: what Automate's built-in prompts (Inbox, tracks, calendar planner) call you (empty = "the user").
 - Deleted threads can be restored with **Undo** right after, and are kept in `trash/` for 30 days.
 
 ### Loops
@@ -259,6 +259,19 @@ it writes, and can edit the project's loops in place ("make the scout loop run a
 seconds. A loop file that shows up in a project on its own (a clone or `git pull`) is switched off until you
 switch it on in Automate, and so is one edited outside Automate's editor to change `check:`, bypass, Chrome or what
 lets it act on its own (permission, Bash/Write/Edit in `allowed_tools`, `cwd`).
+
+## Connections: MCP servers, connectors and APIs
+
+Settings → Connections lists every MCP server and claude.ai connector Claude Code can use, with its health.
+
+- **Add MCP Server…**: fill in a command (stdio) or URL (HTTP/SSE), or paste a JSON config from a README or
+  Claude Desktop. It's added to Claude Code's user config (`claude mcp add-json -s user`), so it works in every
+  thread, loop and in Terminal. **Sign In** handles servers and connectors that need authentication.
+- **Add claude.ai Connector…** opens claude.ai → Settings → Connectors; press Check Again afterwards.
+- **Ask first**: untick it to let threads use that server's tools without a permission check (loops use their own
+  `allowed_tools`, e.g. `mcp__github`).
+- **APIs**: a name, base URL and key. Threads and loops get `AUTOMATE_API_<NAME>_URL` and `AUTOMATE_API_<NAME>_KEY`
+  and a note on how to call it with curl. Keys stay in `secrets.json` (owner-only).
 
 ## Texting Automate (free)
 
@@ -352,6 +365,50 @@ loops with `catch_up: true` run as soon as the Mac wakes after a missed time.
   localhost: pairing, commands, buttons, chat, files, approvals, swipe-replies).
 - Layout: `Sources/AutomateCore` is the engine (CLI runner, loop parser, scheduler, storage; Foundation only,
   covered by tests). `Sources/Automate` is the SwiftUI app.
+
+## Local models
+
+Threads and loops can also run on a model on your Mac through [Ollama](https://ollama.com), next to Opus/Sonnet/
+Haiku/Fable in every model picker ("On this Mac (Ollama)"), or `model: local:<ollama model>` in a loop file. Claude
+Code itself still does the work (tools, permissions, sessions); only the model behind it changes, for that one run.
+The run keeps everything a Claude run has: the Chrome switch (Claude in Chrome), claude.ai connectors (Gmail,
+Calendar, Docs…), your MCP servers, and Connections' APIs including Canvas (`$AUTOMATE_API_CANVAS_URL` / `_KEY`).
+Those load through Claude Code's tool search, so the prompt stays small enough for the local model.
+
+How: Automate starts a small router (`LocalRouter`, a python3 script on `127.0.0.1:11435`, gone when Automate quits)
+and points that run's Claude Code at it, so Claude Code stays on your claude.ai login. The router sends the local
+model's requests to Ollama *without* your login token, and two kinds of request to Anthropic on Sonnet
+(`LocalModel.checkerModel`), which uses a little of your Claude usage:
+- **Auto mode's safety check**: Claude Code asks it before risky actions (Chrome, MCP tools, some commands); its
+  prompt (~35k tokens) doesn't fit the local model, and a real Claude model should be the one vetting actions.
+  It sees the run's transcript. In **Bypass** there's no check, so nothing goes to Anthropic but web searches.
+- **Web search** (Claude Code's WebSearch runs on Anthropic's servers; Ollama can't).
+Without python3 (Xcode Command Line Tools) the run talks to Ollama directly: same model, but no Chrome, no claude.ai
+connectors and no Auto-mode check (use Bypass or Accept edits). `AUTOMATE_ROUTER_PORT` changes the port.
+
+The built-in choice is **Local · Qwen3.5 9B (abliterated)**. Set it up once (about 6.3 GB):
+
+```sh
+ollama pull hf.co/mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF:Q4_K_M
+cat > /tmp/Modelfile <<'MF'
+FROM hf.co/mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF:Q4_K_M
+RENDERER qwen3.5
+PARSER qwen3.5
+PARAMETER num_ctx 32768
+MF
+ollama create qwen3.5-9b-abliterated-32k -f /tmp/Modelfile
+```
+
+`RENDERER qwen3.5` is needed: the GGUF's own chat template rejects Claude Code's requests ("System message must be
+at the beginning"). `num_ctx 32768` replaces Ollama's 4k default, which can't hold Claude Code's prompt; it uses
+about 6.7 GB while loaded. Keep the Ollama app open; if it isn't, the thread says so instead of waiting.
+On an M3 with 16 GB a new thread or loop run takes about 1–2 min before the first word (it reads a ~9k-token
+prompt, more in a project with a big memory file, then thinks), and later turns in the same thread a few seconds
+each plus ~14 tokens/s of writing. Automate leaves out
+Claude Code's Agent, Workflow, ScheduleWakeup, ReportFindings, ListAgents and Skill tools for local models. A 9B
+model handles reading, editing and running commands, but it's far weaker than Claude: check its work.
+`AUTOMATE_OLLAMA_URL` points Automate at Ollama elsewhere (default `http://localhost:11434`). Debug builds:
+`--localtest` (stand-ins) and `--locallive` (the real model).
 
 ## Ideas for next
 

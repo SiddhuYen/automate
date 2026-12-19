@@ -26,6 +26,15 @@ public struct ClaudeRequest: Sendable {
     public var forkSession: Bool
     /// Start a new session in its own git worktree and branch (`--worktree <name>`); ignored when resuming.
     public var worktree: String?
+    /// Keep stdin open (`--input-format stream-json`) so more messages can go into the same running claude, e.g.
+    /// while it waits on background tasks (`ClaudeSession.send`). Close it with `closeInput()` or claude never exits.
+    /// Claude echoes each message when it starts on it (`--replay-user-messages` → `.messageReceived`).
+    public var keepInputOpen: Bool
+    /// Added to the claude process's environment (API URLs and keys from Settings → Connections).
+    public var extraEnvironment: [String: String]
+    /// Claude Code config folder (`CLAUDE_CONFIG_DIR`) = which account runs this. nil = whichever Automate is on
+    /// (`ClaudeAccounts.activeConfigDir`, filled in when it starts).
+    public var configDir: String?
 
     public init(prompt: String, cwd: URL) {
         self.prompt = prompt
@@ -45,6 +54,17 @@ public struct ClaudeRequest: Sendable {
         self.tools = nil
         self.forkSession = false
         self.worktree = nil
+        self.keepInputOpen = false
+        self.extraEnvironment = [:]
+        self.configDir = nil
+    }
+
+    /// One user message as a stream-json input line.
+    public static func inputLine(_ text: String) -> Data {
+        let obj: [String: Any] = ["type": "user", "message": ["role": "user", "content": text]]
+        var data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+        data.append(0x0A)
+        return data
     }
 
     /// CLI arguments (not including the executable). The prompt is sent on stdin.
@@ -56,12 +76,14 @@ public struct ClaudeRequest: Sendable {
             args += ["--resume", id]
             if forkSession { args.append("--fork-session") }
         }
-        if let m = model, !m.isEmpty { args += ["--model", m] }
+        if let m = model, !m.isEmpty { args += ["--model", ClaudeModels.cliName(m)] }
         if let e = effort, !e.isEmpty { args += ["--effort", e] }
         if let p = permissionMode { args += ["--permission-mode", p.rawValue] }
         if let tools { args += ["--tools", tools.joined(separator: ",")] }
         if !allowedTools.isEmpty { args += ["--allowed-tools", allowedTools.joined(separator: ",")] }
-        if !disallowedTools.isEmpty { args += ["--disallowed-tools", disallowedTools.joined(separator: ",")] }
+        var disallowed = disallowedTools
+        if isLocalModel { disallowed += LocalModel.unusableTools.filter { !disallowed.contains($0) } }
+        if !disallowed.isEmpty { args += ["--disallowed-tools", disallowed.joined(separator: ",")] }
         if let s = appendSystemPrompt, !s.isEmpty { args += ["--append-system-prompt", s] }
         for dir in addDirs { args += ["--add-dir", dir.path] }
         if let n = sessionName, !n.isEmpty, resumeSessionId == nil { args += ["--name", n] }
@@ -69,7 +91,32 @@ public struct ClaudeRequest: Sendable {
         if chrome { args.append("--chrome") }
         if streamText { args.append("--include-partial-messages") }
         if freshSystemPrompt { args += ["--system-prompt-snapshot", "off"] }
+        if keepInputOpen { args += ["--input-format", "stream-json", "--replay-user-messages"] }
         return args
+    }
+
+    /// Runs on a model on this Mac through Ollama ("local:…"), not on Anthropic.
+    public var isLocalModel: Bool { ClaudeModels.isLocal(model) }
+
+    /// Runs on Gemini through the Antigravity CLI ("agy:…"), not Claude Code (`AgyCLI`).
+    public var isAgyModel: Bool { ClaudeModels.isAgy(model) }
+
+    /// The environment for this claude process: `base` (the app's) with `path` as PATH, no stray API key, and for a
+    /// local model the Ollama settings (`LocalModel.environment`, through `localRouter` if it's running). Claude
+    /// models get exactly what they always did.
+    public func environment(base: [String: String], path: String, localRouter: String? = nil) -> [String: String] {
+        var env = base
+        env["PATH"] = path
+        // Make sure a stray key in the app's environment doesn't override the subscription login.
+        env.removeValue(forKey: "ANTHROPIC_API_KEY")
+        env.removeValue(forKey: "CLAUDECODE")
+        env.merge(extraEnvironment) { _, new in new }
+        // Which account: the second one's folder, or Claude Code's default for the main one.
+        if let dir = configDir, !dir.isEmpty { env["CLAUDE_CONFIG_DIR"] = dir } else { env.removeValue(forKey: "CLAUDE_CONFIG_DIR") }
+        if let m = model, isLocalModel {
+            env.merge(LocalModel.environment(model: ClaudeModels.cliName(m), router: localRouter)) { _, new in new }
+        }
+        return env
     }
 }
 
@@ -131,16 +178,57 @@ public final class ClaudeSession: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var timedOutFlag = false
+    /// stdin while it's open for more messages (keepInputOpen); writes go through `inputQueue` in order.
+    private var input: FileHandle?
+    private let inputQueue = DispatchQueue(label: "claude stdin")
+    /// The config folder (account) this claude runs on; nil = the main account.
+    public let configDir: String?
+    public var account: ClaudeAccounts.Which { configDir == nil ? .main : .second }
+    /// Runs on the Antigravity CLI (Gemini), not Claude Code: its failures say nothing about Claude's sign-in or usage.
+    public let isAgy: Bool
 
     /// Ignore SIGPIPE once per process, so a claude process that exits early can't kill the app.
     private static let ignoreSigpipe: Void = { signal(SIGPIPE, SIG_IGN) }()
 
-    private init(process: Process, events: AsyncStream<ClaudeEvent>) {
+    private init(process: Process, events: AsyncStream<ClaudeEvent>, configDir: String? = nil, isAgy: Bool = false) {
         self.process = process
         self.events = events
+        self.configDir = configDir
+        self.isAgy = isAgy
+    }
+
+    /// Claude can still take another message (keepInputOpen, input not closed, still running).
+    public var acceptsInput: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return input != nil && !cancelled && process.isRunning
+    }
+
+    /// Send another message into the running claude. False if it can't take one any more.
+    @discardableResult
+    public func send(_ text: String) -> Bool {
+        lock.lock()
+        guard let h = input, !cancelled, process.isRunning else { lock.unlock(); return false }
+        lock.unlock()
+        let data = ClaudeRequest.inputLine(text)
+        inputQueue.async { try? h.write(contentsOf: data) }
+        return true
+    }
+
+    /// No more messages: claude finishes what it's doing (and its background tasks), then exits.
+    public func closeInput() {
+        lock.lock()
+        let h = input
+        input = nil
+        lock.unlock()
+        if let h { inputQueue.async { try? h.close() } }
+    }
+
+    fileprivate func openInput(_ h: FileHandle) {
+        lock.lock(); input = h; lock.unlock()
     }
 
     public func cancel() {
+        closeInput()
         lock.lock(); cancelled = true; lock.unlock()
         guard process.isRunning else { return }
         process.interrupt() // SIGINT, like pressing Ctrl-C
@@ -175,17 +263,38 @@ public final class ClaudeSession: @unchecked Sendable {
     public static func start(_ request: ClaudeRequest, location: ClaudeLocation,
                              timeout: TimeInterval? = nil) throws -> ClaudeSession {
         _ = ignoreSigpipe
+        var request = request
+        let agy = request.isAgyModel
+        // Local and agy models don't use a Claude account; everything else runs on the account Automate is on now.
+        if request.configDir == nil, !request.isLocalModel, !agy { request.configDir = ClaudeAccounts.activeConfigDir }
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: location.executable)
-        process.arguments = request.arguments()
         process.currentDirectoryURL = request.cwd
-
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = location.path
-        // Make sure a stray key in the app's environment doesn't override the subscription login.
-        env.removeValue(forKey: "ANTHROPIC_API_KEY")
-        env.removeValue(forKey: "CLAUDECODE")
-        process.environment = env
+        // Each line of output becomes events; agy's need a translator that remembers the step being written.
+        let parse: (String) -> [ClaudeEvent]
+        if agy {
+            // Gemini through the Antigravity CLI: its own binary, arguments and event format (AgyCLI).
+            guard let exe = AgyCLI.locate(path: location.path) else { throw AgyCLI.NotInstalled() }
+            process.executableURL = URL(fileURLWithPath: exe)
+            process.arguments = AgyCLI.arguments(for: request)
+            process.environment = AgyCLI.environment(base: ProcessInfo.processInfo.environment, path: location.path,
+                                                     extra: request.extraEnvironment)
+            let translator = AgyEventTranslator(streamText: request.streamText)
+            parse = translator.translate(line:)
+            // agy has no echo of messages sent in later, so Automate's mid-run messages queue instead.
+            request.keepInputOpen = false
+        } else {
+            process.executableURL = URL(fileURLWithPath: location.executable)
+            process.arguments = request.arguments()
+            // A local model needs Ollama: say so now instead of letting Claude Code retry a dead server for minutes.
+            var router: String?
+            if let m = request.model, request.isLocalModel {
+                if let problem = LocalModel.check(model: ClaudeModels.cliName(m)) { throw problem }
+                router = LocalRouter.ensureRunning()
+            }
+            process.environment = request.environment(base: ProcessInfo.processInfo.environment, path: location.path,
+                                                      localRouter: router)
+            parse = ClaudeEventParser.parse(line:)
+        }
 
         let stdin = Pipe()
         let stdout = Pipe()
@@ -196,17 +305,22 @@ public final class ClaudeSession: @unchecked Sendable {
 
         var continuation: AsyncStream<ClaudeEvent>.Continuation!
         let stream = AsyncStream<ClaudeEvent> { continuation = $0 }
-        let session = ClaudeSession(process: process, events: stream)
+        let session = ClaudeSession(process: process, events: stream, configDir: request.configDir, isAgy: agy)
         let cont = continuation!
 
         try FileManager.default.createDirectory(at: request.cwd, withIntermediateDirectories: true)
         try process.run()
 
-        // Send the prompt on stdin, then close it.
-        let promptData = Data(request.prompt.utf8)
-        DispatchQueue.global().async {
-            try? stdin.fileHandleForWriting.write(contentsOf: promptData)
-            try? stdin.fileHandleForWriting.close()
+        // Send the prompt on stdin, then close it (or, with keepInputOpen, leave it open for more messages).
+        if request.keepInputOpen {
+            session.openInput(stdin.fileHandleForWriting)
+            session.inputQueue.async { try? stdin.fileHandleForWriting.write(contentsOf: ClaudeRequest.inputLine(request.prompt)) }
+        } else {
+            let promptData = agy ? AgyCLI.inputLine(AgyCLI.message(for: request)) : Data(request.prompt.utf8)
+            DispatchQueue.global().async {
+                try? stdin.fileHandleForWriting.write(contentsOf: promptData)
+                try? stdin.fileHandleForWriting.close()
+            }
         }
 
         // Collect stderr for error reporting.
@@ -234,7 +348,7 @@ public final class ClaudeSession: @unchecked Sendable {
         let reader = Thread {
             var sawResult = false
             func handle(_ bytes: ArraySlice<UInt8>) {
-                for event in ClaudeEventParser.parse(line: String(decoding: bytes, as: UTF8.self)) {
+                for event in parse(String(decoding: bytes, as: UTF8.self)) {
                     if case .result = event { sawResult = true }
                     cont.yield(event)
                 }
@@ -267,6 +381,7 @@ public final class ClaudeSession: @unchecked Sendable {
             }
             if !buffer.isEmpty { handle(buffer[...]) }
             process.waitUntilExit()
+            session.closeInput()
             stderr.fileHandleForReading.readabilityHandler = nil
             errBox.append(stderr.fileHandleForReading.readDataToEndOfFile())
             if !sawResult {
@@ -276,7 +391,8 @@ public final class ClaudeSession: @unchecked Sendable {
                 } else if session.wasCancelled {
                     cont.yield(.processError("Stopped."))
                 } else {
-                    let msg = err.isEmpty ? "claude exited with status \(process.terminationStatus)" : err
+                    let name = agy ? "agy" : "claude"
+                    let msg = err.isEmpty ? "\(name) exited with status \(process.terminationStatus)" : err
                     cont.yield(.processError(msg))
                 }
             }
@@ -306,6 +422,8 @@ public struct ClaudeAuth: Equatable, Sendable {
     public var method: String
     /// "max", "pro", …
     public var plan: String?
+    public var email: String?
+    public var orgName: String?
 
     public var usesSubscription: Bool { method == "claude.ai" }
 
@@ -313,12 +431,22 @@ public struct ClaudeAuth: Equatable, Sendable {
         guard let start = json.firstIndex(of: "{"),
               let obj = (try? JSONSerialization.jsonObject(with: Data(json[start...].utf8))) as? [String: Any],
               let loggedIn = obj["loggedIn"] as? Bool else { return nil }
-        return ClaudeAuth(loggedIn: loggedIn, method: obj["authMethod"] as? String ?? "unknown",
-                          plan: obj["subscriptionType"] as? String)
+        var a = ClaudeAuth(loggedIn: loggedIn, method: obj["authMethod"] as? String ?? "unknown",
+                           plan: obj["subscriptionType"] as? String)
+        a.email = obj["email"] as? String
+        a.orgName = obj["orgName"] as? String
+        return a
     }
 
     /// Runs `claude auth status`. Call off the main thread.
-    public static func check(_ location: ClaudeLocation) -> ClaudeAuth? {
+    public init(loggedIn: Bool, method: String, plan: String?) {
+        self.loggedIn = loggedIn
+        self.method = method
+        self.plan = plan
+    }
+
+    /// `configDir`: the second account's folder; nil = the main account.
+    public static func check(_ location: ClaudeLocation, configDir: String? = nil) -> ClaudeAuth? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: location.executable)
         p.arguments = ["auth", "status", "--json"]
@@ -326,6 +454,7 @@ public struct ClaudeAuth: Equatable, Sendable {
         env["PATH"] = location.path
         env.removeValue(forKey: "ANTHROPIC_API_KEY")
         env.removeValue(forKey: "CLAUDECODE")
+        if let configDir { env["CLAUDE_CONFIG_DIR"] = configDir } else { env.removeValue(forKey: "CLAUDE_CONFIG_DIR") }
         p.environment = env
         let out = Pipe()
         p.standardOutput = out

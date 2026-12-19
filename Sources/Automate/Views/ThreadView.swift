@@ -14,9 +14,12 @@ struct ThreadView: View {
                 if thread.items.isEmpty {
                     EmptyThreadHint(isProject: thread.projectId != nil)
                 } else {
-                    TranscriptView(items: thread.items, isRunning: model.runningThreadIds.contains(threadId))
+                    TranscriptView(items: thread.items, isRunning: model.runningThreadIds.contains(threadId),
+                                   waitingOn: model.isWaitingOnBackground(threadId)
+                                       ? (model.threadBackgroundTasks[threadId] ?? []) : nil)
+                        .environment(\.markdownBaseFolder, model.workingDirectory(for: thread))
                 }
-                if !model.runningThreadIds.contains(threadId), let failed = Self.lastFailure(thread.items) {
+                if !model.runningThreadIds.contains(threadId), !model.signedOut, let failed = Self.lastFailure(thread.items) {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.orange)
                         if let reset = model.usage.first(where: { $0.status == "rejected" || $0.utilization >= 1 })?.resetsAt, reset > Date() {
@@ -66,11 +69,14 @@ struct ThreadHeader: View {
                 ))
                 .textFieldStyle(.plain)
                 .font(.title3.weight(.semibold))
-                Text(model.project(for: thread)?.path ?? (thread.workingDirectory ?? "Research workspace"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                HStack(spacing: 8) {
+                    if let node = thread.trackNode { NodeChip(address: node) }
+                    Text(model.project(for: thread)?.path ?? (thread.workingDirectory ?? "Research workspace"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
             Spacer()
             if thread.projectId != nil {
@@ -128,6 +134,7 @@ struct ThreadHeader: View {
                     .disabled(!thread.items.contains { $0.kind == .user })
                 Button("Duplicate Thread") { model.duplicateThread(thread.id) }
                     .help("A copy that remembers this conversation but continues separately")
+                MoveThreadMenu(thread: thread)
                 Divider()
                 Button("Copy Conversation") {
                     copyToPasteboard(TranscriptExport.markdown(title: thread.title, items: thread.items))
@@ -186,25 +193,48 @@ struct EmptyThreadHint: View {
 struct ComposerView: View {
     @Environment(AppModel.self) private var model
     let threadId: UUID
+    /// A narrow pane (the track chat): only the model picker and the menus; effort, permissions and Coordinator
+    /// stay as the thread has them (Open as Thread shows them all).
+    var compact = false
     @State private var dropTargeted = false
     @FocusState private var editorFocused: Bool
     @State private var pasteMonitor: Any?
     @State private var pickingTime = false
     @State private var pickedDate = Date().addingTimeInterval(3600)
 
-    static let models = ["opus", "sonnet", "haiku", "fable"]
+    static let models = ClaudeModels.ids
     static let efforts = ["low", "medium", "high", "xhigh", "max"]
 
     var body: some View {
         let thread = model.threads.first { $0.id == threadId }
         let running = model.runningThreadIds.contains(threadId)
         let currentModel = thread?.model ?? model.settings.defaultModel
-        let modelChoices = Self.models.contains(currentModel) ? Self.models : Self.models + [currentModel]
         let text = Binding(get: { model.drafts[threadId] ?? "" }, set: { model.drafts[threadId] = $0 })
         let queued = model.queuedMessages[threadId] ?? []
         let scheduled = (thread?.scheduled ?? []).sorted { $0.date < $1.date }
 
+        let reminders = model.upcomingReminders.filter { $0.threadId == threadId }
+
         VStack(spacing: 8) {
+            if !reminders.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(reminders) { r in
+                        HStack(spacing: 6) {
+                            Image(systemName: "bell.badge").foregroundStyle(.orange)
+                            Text(AppModel.reminderTime(r.due)).foregroundStyle(.secondary).monospacedDigit()
+                            Text(r.text).lineLimit(1).truncationMode(.tail)
+                            Spacer()
+                            Button { model.cancelReminder(r.id) } label: { Image(systemName: "xmark.circle.fill").accessibilityLabel("Cancel reminder") }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.secondary)
+                                .help("Cancel this reminder (it would be texted to your phone as URGENT)")
+                        }
+                        .font(.callout)
+                    }
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
             if !scheduled.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(scheduled) { m in
@@ -242,7 +272,8 @@ struct ComposerView: View {
                         }
                         .font(.callout)
                     }
-                    Text("Queued: sent when Claude finishes the current reply.")
+                    Text(model.signedOut && !running ? "On hold: sent once Claude Code is signed in again (press Try Again above)."
+                         : "Queued: sent when Claude finishes the current reply.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -266,7 +297,11 @@ struct ComposerView: View {
                         return .handled
                     }
                 if text.wrappedValue.isEmpty {
-                    Text(running ? "Claude is working… type your next message and it'll be sent after." : "Message Claude (drop files or screenshots here)")
+                    Text(model.isWaitingOnBackground(threadId)
+                         ? (model.canSendIntoRun(threadId)
+                            ? "Claude answered and is waiting on a background task. Keep talking; it answers now."
+                            : "A background task is still running. Your next message is sent once it finishes (or press Stop).")
+                         : running ? "Claude is working… type your next message and it'll be sent after." : "Message Claude (drop files or screenshots here)")
                         .foregroundStyle(.tertiary)
                         .padding(.leading, 5)
                         .allowsHitTesting(false)
@@ -293,11 +328,13 @@ struct ComposerView: View {
                     get: { currentModel },
                     set: { v in model.updateThread(threadId) { $0.model = v } }
                 )) {
-                    ForEach(modelChoices, id: \.self) { Text($0.capitalized).tag($0) }
+                    ModelPickerItems(current: currentModel)
                 }
                 .labelsHidden()
-                .frame(width: 100)
+                .frame(width: ClaudeModels.isLocal(currentModel) || ClaudeModels.isAgy(currentModel) ? 210 : 112)
+                .help("A family name always uses its newest version; a numbered one stays on that version. \"On this Mac\" models run in Ollama, with Chrome, connectors and APIs as usual. Gemini models run on the Antigravity CLI (agy): no Claude tools, connectors or Chrome")
 
+                if !compact {
                 Picker("Effort", selection: Binding(
                     get: { thread?.effort ?? model.settings.defaultEffort },
                     set: { v in model.updateThread(threadId) { $0.effort = v } }
@@ -333,6 +370,7 @@ struct ComposerView: View {
                 }
                 .toggleStyle(.button)
                 .help("Let this thread hand tasks to new threads in your projects. Each one's answer comes back here, and this thread can send it more instructions. Up to \(Dispatch.budget) tasks per message you send it.")
+                }
 
                 Menu {
                     let isProject = thread?.projectId != nil
@@ -413,7 +451,8 @@ struct ComposerView: View {
                     .frame(width: 300)
                 }
 
-                Button { submit() } label: { Label(running ? "Queue" : "Send", systemImage: running ? "text.badge.plus" : "arrow.up") }
+                Button { submit() } label: { Label(running && !model.canSendIntoRun(threadId) ? "Queue" : "Send",
+                                               systemImage: running && !model.canSendIntoRun(threadId) ? "text.badge.plus" : "arrow.up") }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -597,5 +636,51 @@ struct GitBadge: View {
     private func ask(_ text: String) {
         showing = false
         model.send(text, in: thread.id)
+    }
+}
+
+/// "Move to Project" for a thread (sidebar right-click and the thread's ⋯ menu).
+struct MoveThreadMenu: View {
+    @Environment(AppModel.self) private var model
+    let thread: ChatThread
+
+    var body: some View {
+        if !model.projects.isEmpty, model.canMoveThread(thread) {
+            Menu("Move to Project") {
+                if thread.projectId != nil {
+                    Button("No Project") { model.moveThread(thread.id, to: nil) }
+                    Divider()
+                }
+                ForEach(model.projects.filter { $0.id != thread.projectId }) { p in
+                    Button(p.name) { model.moveThread(thread.id, to: p) }
+                }
+            }
+            .disabled(model.runningThreadIds.contains(thread.id))
+            .help("The conversation continues in the other project's folder, with its memory")
+        }
+    }
+}
+
+/// Picker rows for a model choice: the family names (always newest), pinned versions, local models, plus `current` if it's
+/// something else (e.g. typed into a loop file). Tags are `String`; use `optional: true` for `String?` pickers.
+struct ModelPickerItems: View {
+    var current: String? = nil
+    var optional = false
+
+    var body: some View {
+        Section("Newest") { rows(ClaudeModels.newest.map(\.id)) }
+        Section("Specific version") { rows(ClaudeModels.versions.map(\.id)) }
+        Section("On this Mac (Ollama)") { rows(ClaudeModels.local.map(\.id)) }
+        Section("Gemini (Antigravity CLI)") { rows(ClaudeModels.agy.map(\.id)) }
+        if let c = current, !c.isEmpty, !ClaudeModels.ids.contains(c) {
+            Section("Other") { rows([c]) }
+        }
+    }
+
+    @ViewBuilder private func rows(_ ids: [String]) -> some View {
+        ForEach(ids, id: \.self) { id in
+            if optional { Text(ClaudeModels.label(for: id)).tag(String?.some(id)) }
+            else { Text(ClaudeModels.label(for: id)).tag(id) }
+        }
     }
 }

@@ -16,6 +16,8 @@ public enum Dispatch {
         public var thread: UUID?
         public var title: String?
         public var message: String
+        /// The track node the new thread works on ("<track>/<id>/…"): it's filed there and gets that node's context.
+        public var track: String?
 
         public init(project: String? = nil, thread: UUID? = nil, title: String? = nil, message: String) {
             self.project = project
@@ -51,7 +53,9 @@ public enum Dispatch {
                 guard let id = UUID(uuidString: t) else { throw ParseError(description: "\"\(t)\" isn't a thread id") }
                 thread = id
             }
-            return Task(project: string("project"), thread: thread, title: string("title"), message: message)
+            var task = Task(project: string("project"), thread: thread, title: string("title"), message: message)
+            task.track = (string("track") ?? string("node")).flatMap { NodeAddress($0)?.description }
+            return task
         }
     }
 
@@ -79,7 +83,9 @@ public enum Dispatch {
         return """
         You're a coordinator thread in Automate: you can hand work to Claude threads in the user's projects. For each
         task, write a JSON file to \(outbox.path)/<short-name>.json:
-          {"project": "<project name>", "title": "<short title>", "message": "<full instructions>"}
+          {"project": "<project name>", "title": "<short title>", "message": "<full instructions>",
+           "track": "<optional node address, e.g. career/pipeline/apply-x>"}
+        With "track", the thread is filed under that node and also gets its context (why, siblings, notes, handoffs).
         To give one of your threads more instructions, write {"thread": "<its id>", "message": "..."} instead.
         Automate starts them when your reply ends; they work in parallel. Each thread sees only your message, not this
         conversation, so make it self-contained (goal, relevant context, what "done" means, what to report back). They

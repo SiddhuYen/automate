@@ -22,9 +22,13 @@ struct AccessSettingsView: View {
 
             Section("Claude account") {
                 AccessRow("Account", accountText, tone: accountTone)
+                AccessRow("Second account", model.secondAccountFolder == nil ? "Off"
+                          : model.secondAccountReady ? "On: \(model.accountName(.second)) takes over when the main one runs out"
+                          : "On, but not signed in", tone: model.secondAccountFolder != nil && !model.secondAccountReady ? .warn : .normal,
+                          detail: "Now using \(model.accountName(model.accountSwitch.active)).")
                 AccessRow("claude command", model.detectedClaude?.executable ?? "Not found",
                           tone: model.detectedClaude == nil ? .bad : .normal)
-                HowTo("General tab → Claude. To switch accounts, run `claude` in Terminal and use /login.") {
+                HowTo("General tab → Claude (main) and Second Claude account. To switch the main account, run `claude` in Terminal and use /login.") {
                     Button("Open General") { tab = .general }
                 }
             }
@@ -40,6 +44,24 @@ struct AccessSettingsView: View {
                     AccessRow("Threads set to bypass / don't ask", risky.map(\.title).prefix(5).joined(separator: ", "), tone: .warn)
                 }
                 AccessRow("Threads may set up loops", s.threadsCanMakeLoops ? "Yes (they arrive switched off for review)" : "No")
+                AccessRow("Threads may set reminders", s.threadsCanMakeLoops ? "Yes (texted to your phone as URGENT, even in quiet hours)" : "No",
+                          detail: "To change: General tab → \"Let Claude set up loops and reminders\". Cancel one on the Reminders page.")
+                AccessRow("Threads and loops update your tracks",
+                          !model.tracksFileExists ? "No tracks file yet" : s.tracksAutoUpdate ? "Yes, on their own (finished tasks, new due dates and steps)" : "No",
+                          detail: "Threads, and loops that may act (not \"ask\" loops or dry runs), can edit \(model.store.tracksFile.path). To change: General tab → Tracks. Every thread may also write proposed tracks to tracks/staging/ (nothing is used until you Accept it on the Tracks page). The Tracks page writes only the checkboxes, thread links and tracks you accept there.")
+                AccessRow("Automate Inbox (Message Automate)",
+                          s.messaging.captureTexts && s.messaging.allowRemoteChat ? "Texts that aren't replies, and capture boxes" : "Capture boxes only",
+                          detail: "One coordinator thread acts on what you send it: Google Calendar events (blocks it invents: \(s.calendarMode == .auto ? "written directly" : "suggested only")), tasks in tracks.json, reminders, node notes, and threads it starts for the work. It drafts emails and messages, never sends them. To change: Messaging tab (texts) · General → Tracks (calendar).")
+                AccessRow("Calendar scheduler",
+                          !s.effortEstimates ? "Off" : s.calendarMode == .auto ? "Reads every 3 h; adds planned blocks on its own" : "Reads every 3 h; adds blocks you approve",
+                          detail: "One quick Claude run reads the next 14 days (list_events only). Approved blocks are created by one run that can only create_event, with no notifications or guests. It never changes or deletes events it didn't create; it links your own #lifeplan blocks to matching tasks without touching them. To change: General → Tracks.")
+                AccessRow("Email router", model.loops.contains { $0.router } ? "The \"\(model.loops.first { $0.router }!.name)\" loop" : "No router loop",
+                          detail: "The loop with router: true reads your mail (read-only) and reports structured events. Automate applies them to the tracks: rejections drop that alternative path, invites and next steps become tasks, replies end a wait, confirmations check tasks off, the rest waits under Captured for you to file. It never drafts, sends, labels or archives.")
+                AccessRow("Gmail drafts", "Only when you choose Create Gmail Draft on a draft task",
+                          detail: "One Claude run that may search/read your mail and create one draft (create_draft). It can't send. When the draft shows up in Sent the task checks off and a \(s.followUpDays)-day reply clock starts; no reply → a follow-up task.")
+                AccessRow("Morning tracks text",
+                          s.tracksMorningText ? "Yes, at \(Self.clock(s.tracksMorningMinute)) (\(model.messaging.isAnyChannelOn ? "to your phone" : "Mac notification: no phone channel on"))" : "No",
+                          detail: "Built from tracks.json without running Claude; not held for quiet hours. To change: General tab → Tracks.")
                 AccessRow("Project threads on their own git branch", s.worktreeByDefault ? "Yes" : "No")
                 let coordinators = model.threads.filter { !$0.archived && $0.isCoordinator == true }
                 AccessRow("Coordinator threads (start threads in your projects)",
@@ -123,7 +145,18 @@ struct AccessSettingsView: View {
                 AccessRow("Plugins on", claudeConfig.plugins.isEmpty ? "None" : claudeConfig.plugins.joined(separator: ", "))
                 AccessRow("Local MCP servers", claudeConfig.mcpServers.isEmpty ? "None" : claudeConfig.mcpServers.joined(separator: ", "))
                 AccessRow("claude.ai connectors", "Gmail, Calendar and the like come from your claude.ai account")
-                HowTo("Rules and plugins: ~/.claude/settings.json (or /permissions and /plugin in `claude`). MCP servers: `claude mcp`. Connectors: claude.ai → Settings → Connectors.") {
+                AccessRow("MCP tools threads use without asking",
+                          model.connections.autoAllowList.isEmpty ? "None" : model.connections.autoAllowList.joined(separator: ", "),
+                          tone: model.connections.autoAllowList.isEmpty ? .normal : .warn)
+                AccessRow("APIs (keys go to every thread and loop)",
+                          model.connections.enabledAPINames.isEmpty ? "None" : model.connections.enabledAPINames.joined(separator: ", "),
+                          detail: "As environment variables; the keys stay in the secrets file.")
+                AccessRow("Canvas token",
+                          CanvasConnection.tokenSaved() == nil ? "None" : (model.connections.canvasSite ?? "Saved, no site set"),
+                          detail: "In ~/.config/canvas-token. Read-only checks on the Tracks page"
+                            + (model.connections.canvasForThreads ? "; threads and loops may read Canvas too." : "; threads don't get it."))
+                HowTo("MCP servers, connectors, APIs and Canvas: the Connections tab (it runs `claude mcp` for you). Rules and plugins: ~/.claude/settings.json (or /permissions and /plugin in `claude`). Connectors: claude.ai → Settings → Connectors.") {
+                    Button("Connections") { tab = .connections }
                     Button("Show settings.json") { reveal(ClaudeConfig.settingsURL) }
                     Button("Connectors") { open("https://claude.ai/settings/connectors") }
                 }
@@ -172,6 +205,11 @@ struct AccessSettingsView: View {
         }
     }
 
+    /// 585 → "9:45 AM".
+    static func clock(_ minute: Int) -> String {
+        Calendar.current.startOfDay(for: Date()).addingTimeInterval(Double(minute) * 60).formatted(date: .omitted, time: .shortened)
+    }
+
     static func explain(_ mode: PermissionMode) -> String {
         switch mode {
         case .plan: return "Read-only: Claude can look and suggest, but can't edit files or run changing commands."
@@ -196,7 +234,7 @@ struct AccessSettingsView: View {
     }
 }
 
-enum SettingsTab: Hashable { case general, loops, messaging, access }
+enum SettingsTab: Hashable { case general, loops, messaging, connections, access }
 
 private struct AccessRow: View {
     enum Tone { case normal, warn, bad }

@@ -15,6 +15,9 @@ struct SettingsView: View {
             MessagingSettingsView()
                 .tabItem { Label("Messaging", systemImage: "message") }
                 .tag(SettingsTab.messaging)
+            ConnectionsSettingsView()
+                .tabItem { Label("Connections", systemImage: "puzzlepiece.extension") }
+                .tag(SettingsTab.connections)
             AccessSettingsView(tab: $tab)
                 .tabItem { Label("Access", systemImage: "lock.shield") }
                 .tag(SettingsTab.access)
@@ -25,6 +28,15 @@ struct SettingsView: View {
 
 struct GeneralSettingsView: View {
     @Environment(AppModel.self) private var model
+
+    /// Minutes after midnight as a time picker.
+    private func minuteBinding(_ key: WritableKeyPath<AppSettings, Int>) -> Binding<Date> {
+        Binding(get: { Calendar.current.startOfDay(for: Date()).addingTimeInterval(Double(model.settings[keyPath: key]) * 60) },
+                set: { d in
+                    let c = Calendar.current.dateComponents([.hour, .minute], from: d)
+                    model.settings[keyPath: key] = (c.hour ?? 0) * 60 + (c.minute ?? 0)
+                })
+    }
     @State private var launchAtLogin = LaunchAtLogin.isEnabled
     @State private var loginError: String?
     @State private var notificationStatus = "Checking…"
@@ -63,9 +75,11 @@ struct GeneralSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            SecondAccountSection()
+
             Section("New threads") {
                 Picker("Model", selection: $model.settings.defaultModel) {
-                    ForEach(ComposerView.models, id: \.self) { Text($0.capitalized).tag($0) }
+                    ModelPickerItems(current: model.settings.defaultModel)
                 }
                 Picker("Effort", selection: $model.settings.defaultEffort) {
                     ForEach(ComposerView.efforts, id: \.self) { Text($0).tag($0) }
@@ -84,7 +98,69 @@ struct GeneralSettingsView: View {
                     .onChange(of: model.settings.quickAskHotKey) { _, on in QuickAsk.shared.setEnabled(on) }
             }
 
+            Section("Tracks") {
+                Toggle("Threads and loops keep your tracks up to date on their own", isOn: $model.settings.tracksAutoUpdate)
+                    .help("They check off tasks they finish or you say you did, and add new due dates and next steps to tracks.json.")
+                Toggle("Plan my tasks into free calendar time", isOn: $model.settings.effortEstimates)
+                    .help("Estimates for your tasks over 30 min (guessed from titles when missing), planned blocks, and warnings when a goal's work doesn't fit before its due date. Reads your Google Calendar every 3 hours.")
+                HStack {
+                    DatePicker("Plan between", selection: minuteBinding(\.scheduleDayStart), displayedComponents: .hourAndMinute)
+                    DatePicker("and", selection: minuteBinding(\.scheduleDayEnd), displayedComponents: .hourAndMinute)
+                }
+                .disabled(!model.settings.effortEstimates)
+                HStack {
+                    DatePicker("Fri/Sat nights", selection: minuteBinding(\.scheduleWeekendStart), displayedComponents: .hourAndMinute)
+                    DatePicker("to", selection: minuteBinding(\.scheduleWeekendEnd), displayedComponents: .hourAndMinute)
+                }
+                .disabled(!model.settings.effortEstimates)
+                .help("A later planning window on Friday and Saturday")
+                Toggle("Plan each day bottom-up (every goal and track bids for the day)", isOn: $model.settings.bidPlanning)
+                    .disabled(!model.settings.effortEstimates)
+                    .help("Once a day and on Re-plan: haiku runs for the goals, sonnet for the tracks and the calendar. Only goals that changed are asked again. Turn off to use the simple rule-based planner.")
+                if model.settings.bidPlanning {
+                    DatePicker("Daily re-plan at", selection: minuteBinding(\.replanMinute), displayedComponents: .hourAndMinute)
+                        .disabled(!model.settings.effortEstimates)
+                }
+                Toggle("Offer to free a calendar block when its task is done early", isOn: $model.settings.offerFreeSlot)
+                    .help("Only for blocks Automate made, and only when you click \"Free this slot\" on Today. Your own events are never changed.")
+                Toggle("Weekly review on Sundays (what moved, what stalled, what's at risk)", isOn: $model.settings.weeklyReview)
+                Picker("Calendar blocks Automate comes up with", selection: $model.settings.calendarMode) {
+                    Text("Suggest them for me to approve").tag(Captures.CalendarMode.suggest)
+                    Text("Put them on my calendar").tag(Captures.CalendarMode.auto)
+                }
+                .help("Prep time and work sessions. Events you state yourself (\"class tmrw at 3\") are always added.")
+                Toggle("Evening check-in: \"What did you finish today?\"", isOn: $model.settings.eveningCheckin)
+                    .help("A text with today's blocks and dues that are still open. Your reply checks things off and reschedules what slipped. Skipped when nothing was planned.")
+                if model.settings.eveningCheckin {
+                    HStack {
+                        DatePicker("at", selection: minuteBinding(\.eveningMinute), displayedComponents: .hourAndMinute)
+                        ForEach(Array(zip(1...7, ["S", "M", "T", "W", "T", "F", "S"])), id: \.0) { d, label in
+                            Toggle(label, isOn: Binding(get: { model.settings.eveningDays.contains(d) },
+                                                        set: { on in if on { model.settings.eveningDays.insert(d) } else { model.settings.eveningDays.remove(d) } }))
+                                .toggleStyle(.button).controlSize(.small)
+                        }
+                    }
+                }
+                Stepper("Follow up on a sent email after \(model.settings.followUpDays) days without a reply",
+                        value: $model.settings.followUpDays, in: 2...21)
+                Toggle("Text me what's due each morning", isOn: $model.settings.tracksMorningText)
+                DatePicker("Morning text at", selection: Binding(
+                    get: { Calendar.current.startOfDay(for: Date()).addingTimeInterval(Double(model.settings.tracksMorningMinute) * 60) },
+                    set: { d in
+                        let c = Calendar.current.dateComponents([.hour, .minute], from: d)
+                        model.settings.tracksMorningMinute = (c.hour ?? 9) * 60 + (c.minute ?? 45)
+                    }), displayedComponents: .hourAndMinute)
+                    .disabled(!model.settings.tracksMorningText)
+                Text("Built from tracks.json without running Claude: what's overdue, what's due today, and tasks Claude can start in one click. Skipped when there's nothing; sent once a day, or later that morning if the Mac was asleep (not after 3 PM). \(model.tracksFileExists ? "" : "No tracks file yet.")")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("About you") {
+                TextField("Your name", text: $model.settings.userName, prompt: Text("the user"))
+                Text("What Automate's built-in prompts (Inbox, tracks, calendar planner) call you. Empty = \"the user\".")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 TextEditor(text: $model.settings.customInstructions)
                     .font(.body)
                     .frame(minHeight: 60, maxHeight: 120)
@@ -162,6 +238,10 @@ struct MenuBarView: View {
         }
         if let week = model.usage.first(where: { $0.name == "seven_day" }) {
             Text("Usage: \(Int((week.utilization * 100).rounded()))% of 7-day limit")
+        }
+        Button("Usage…") {
+            NSApp.activate(ignoringOtherApps: true)
+            openWindow(id: "usage")
         }
         if model.pausedUntil != nil {
             Button("Resume Loops") { model.pauseLoops(until: nil) }
@@ -256,5 +336,60 @@ struct LoopSettingsView: View {
 
         }
         .modifier(SettingsFormStyle())
+    }
+}
+
+/// Settings → General → Second Claude account: a second subscription (say a school one) that threads and loops move
+/// to when the main account runs out of usage, and back when its limit resets.
+struct SecondAccountSection: View {
+    @Environment(AppModel.self) private var model
+    @State private var problem: String?
+
+    var body: some View {
+        @Bindable var model = model
+        Section("Second Claude account") {
+            Toggle("Use a second account when this one runs out", isOn: $model.settings.secondAccountOn)
+                .onChange(of: model.settings.secondAccountOn) { _, on in
+                    if on { problem = model.setUpSecondAccount() } else { model.chooseAccount() }
+                }
+            TextField("Folder", text: $model.settings.secondAccountFolder, prompt: Text(ClaudeAccounts.defaultFolder))
+                .onSubmit { model.refreshSecondAccount() }
+            LabeledContent("Signed in") {
+                if let a = model.secondAuth {
+                    if !a.loggedIn {
+                        Text("Not yet").foregroundStyle(Color.orange)
+                    } else if !a.usesSubscription {
+                        Text("\(a.method): billed per use, so Automate won't use it").foregroundStyle(Color.red)
+                    } else {
+                        Text([a.email, a.orgName, a.plan.map { $0.capitalized + " plan" }].compactMap { $0 }.joined(separator: " · "))
+                            .textSelection(.enabled)
+                    }
+                } else {
+                    Text("Not set up").foregroundStyle(.secondary)
+                }
+            }
+            LabeledContent("Now using") {
+                let active = model.accountSwitch.active
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(model.accountName(active))
+                    ForEach(ClaudeAccounts.Which.allCases, id: \.self) { which in
+                        if let until = model.accountSwitch.outUntil[which], until > Date() {
+                            Text("\(which == .main ? "Main" : "Second") ran out; usable again \(until.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            HStack {
+                Button("Sign In…") { problem = model.signInSecondAccount() }
+                Button("Check Again") { problem = model.setUpSecondAccount() }
+            }
+            if let problem {
+                Text(problem).font(.caption).foregroundStyle(Color.red)
+            }
+            Text("Sign In opens Terminal and your browser: pick the other account there. The folder shares this Mac's Claude Code conversations, settings, skills and plugins with the main one, so a thread carries on where it was. Claude.ai connectors (Gmail, Calendar) belong to each account: connect them on claude.ai while signed in to the second one if loops need them. Automate moves to it when the main account runs out of usage (or passes the \"Hold loops\" percent in Loops), and back when the main limit resets.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 }
